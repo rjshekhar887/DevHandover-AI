@@ -339,19 +339,31 @@ export async function fetchUserRepositories(
 }
 
 /**
+ * Build standard GitHub REST API headers.
+ * Omits Authorization when no token is provided so public repositories can be fetched unauthenticated.
+ */
+function buildGitHubHeaders(accessToken?: string | null): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Accept': 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'DevHandover-AI',
+  };
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+  return headers;
+}
+
+/**
  * Fetch a single repository by owner and name
  */
 export async function fetchRepository(
-  accessToken: string,
+  accessToken: string | null | undefined,
   owner: string,
   repo: string
 ): Promise<GitHubRepository> {
   const response = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
-    headers: {
-      'Authorization': `Bearer ${accessToken}`,
-      'Accept': 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-    },
+    headers: buildGitHubHeaders(accessToken),
   });
 
   if (!response.ok) {
@@ -360,6 +372,12 @@ export async function fetchRepository(
     }
     if (response.status === 401) {
       throw new UnauthorizedError('Invalid or expired GitHub access token');
+    }
+    if (response.status === 403) {
+      const resetTime = response.headers.get('X-RateLimit-Reset');
+      throw new ServiceUnavailableError('GitHub API rate limit exceeded', {
+        resetTime: resetTime ? parseInt(resetTime, 10) * 1000 : undefined,
+      });
     }
     throw new ServiceUnavailableError('Failed to fetch repository');
   }
@@ -371,7 +389,7 @@ export async function fetchRepository(
  * Fetch repository tree (file structure)
  */
 export async function fetchRepositoryTree(
-  accessToken: string,
+  accessToken: string | null | undefined,
   owner: string,
   repo: string,
   branch: string = 'main',
@@ -383,11 +401,7 @@ export async function fetchRepositoryTree(
   const response = await fetch(
     `https://api.github.com/repos/${owner}/${repo}/git/trees/${branch}?${params}`,
     {
-      headers: {
-        'Authorization': `Bearer ${accessToken}`,
-        'Accept': 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
+      headers: buildGitHubHeaders(accessToken),
     }
   );
 
@@ -397,6 +411,12 @@ export async function fetchRepositoryTree(
     }
     if (response.status === 401) {
       throw new UnauthorizedError('Invalid or expired GitHub access token');
+    }
+    if (response.status === 403) {
+      const resetTime = response.headers.get('X-RateLimit-Reset');
+      throw new ServiceUnavailableError('GitHub API rate limit exceeded', {
+        resetTime: resetTime ? parseInt(resetTime, 10) * 1000 : undefined,
+      });
     }
     throw new ServiceUnavailableError('Failed to fetch repository tree');
   }
@@ -408,20 +428,17 @@ export async function fetchRepositoryTree(
  * Fetch file content from repository
  */
 export async function fetchFileContent(
-  accessToken: string,
+  accessToken: string | null | undefined,
   owner: string,
   repo: string,
   path: string,
   branch: string = 'main'
 ): Promise<GitHubFileContent> {
+  const encodedPath = path.split('/').map(encodeURIComponent).join('/');
   const response = await fetch(
-    `https://api.github.com/repos/${owner}/${repo}/contents/${encodeURIComponent(path)}?ref=${branch}`,
+    `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`,
     {
-      headers: {
-        'Authorization': `Bearer ${accessToken}`,
-        'Accept': 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
+      headers: buildGitHubHeaders(accessToken),
     }
   );
 
@@ -431,6 +448,12 @@ export async function fetchFileContent(
     }
     if (response.status === 401) {
       throw new UnauthorizedError('Invalid or expired GitHub access token');
+    }
+    if (response.status === 403) {
+      const resetTime = response.headers.get('X-RateLimit-Reset');
+      throw new ServiceUnavailableError('GitHub API rate limit exceeded', {
+        resetTime: resetTime ? parseInt(resetTime, 10) * 1000 : undefined,
+      });
     }
     throw new ServiceUnavailableError('Failed to fetch file content');
   }

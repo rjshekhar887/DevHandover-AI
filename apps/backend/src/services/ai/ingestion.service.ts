@@ -11,13 +11,13 @@
 import { prisma } from '../../prisma/client';
 import { config } from '../../config';
 import { logger } from '../../utils/logger';
-import { BadRequestError, NotFoundError } from '../../utils/errors';
+import { BadRequestError, ForbiddenError, NotFoundError } from '../../utils/errors';
 import { requireProjectAccess } from '../projectAuthorization';
 import {
   fetchFileContent,
   fetchRepository,
   fetchRepositoryTree,
-  getDemoGitHubToken,
+  getGitHubConnection,
 } from '../githubService';
 import {
   categorizeFile,
@@ -31,7 +31,7 @@ import {
 // Types
 // ---------------------------------------------------------------------------
 
-export type ContextSource = 'GITHUB_PAT' | 'DATABASE' | 'MOCK';
+export type ContextSource = 'GITHUB_PAT' | 'GITHUB_PUBLIC' | 'DATABASE' | 'MOCK';
 
 export interface ContextFile {
   path: string;
@@ -135,13 +135,17 @@ export function buildPromptPacket(context: RepositoryContext, budget = DEFAULT_P
 // ---------------------------------------------------------------------------
 
 /**
- * Pull a high-signal slice of a GitHub repository using the `.env` PAT.
+ * Pull a high-signal slice of a GitHub repository.
+ * Uses the user's stored OAuth token or `.env` GITHUB_PAT when available,
+ * and falls back to unauthenticated GitHub REST API requests for public repos.
  */
 export async function ingestGitHubContext(input: IngestGitHubContextInput): Promise<RepositoryContext> {
   const { projectId, userId, owner, repo, maxFiles = DEFAULT_MAX_FILES, persist = true } = input;
 
   await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER']);
-  const token = getDemoGitHubToken();
+
+  const connection = await getGitHubConnection(userId).catch(() => null);
+  const token = connection?.accessToken || config.GITHUB_PAT || undefined;
 
   const githubRepo = await fetchRepository(token, owner, repo);
   const branch = input.branch || githubRepo.default_branch;
@@ -171,7 +175,7 @@ export async function ingestGitHubContext(input: IngestGitHubContextInput): Prom
 
   const context: RepositoryContext = {
     projectId,
-    source: 'GITHUB_PAT',
+    source: token ? 'GITHUB_PAT' : 'GITHUB_PUBLIC',
     repository: {
       fullName: githubRepo.full_name,
       defaultBranch: branch,
@@ -341,14 +345,23 @@ export function buildMockContext(projectId: string): RepositoryContext {
 }
 
 /**
- * Convenience entry point for the demo: use the PAT when configured,
- * otherwise fall back to the mock context.
+ * Convenience entry point for live ingestion: attempts real GitHub ingestion
+ * (authenticated if a token/PAT exists, or unauthenticated for public repos),
+ * and falls back to the mock context only if the live GitHub API call fails.
  */
 export async function getDemoContext(input: IngestGitHubContextInput): Promise<RepositoryContext> {
-  if (!config.GITHUB_PAT) {
-    await requireProjectAccess(input.projectId, input.userId, ['OWNER', 'MEMBER']);
-    logger.warn('GITHUB_PAT not set; using mock repository context', { projectId: input.projectId });
+  await requireProjectAccess(input.projectId, input.userId, ['OWNER', 'MEMBER']);
+  try {
+    return await ingestGitHubContext(input);
+  } catch (error) {
+    if (error instanceof ForbiddenError || error instanceof NotFoundError) {
+      throw error;
+    }
+    logger.warn('Live GitHub ingestion failed; falling back to mock repository context', {
+      projectId: input.projectId,
+      repository: `${input.owner}/${input.repo}`,
+      reason: error instanceof Error ? error.message : 'Unknown error',
+    });
     return buildMockContext(input.projectId);
   }
-  return ingestGitHubContext(input);
 }
