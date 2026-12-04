@@ -14,6 +14,7 @@ import healthRoutes from './routes/healthRoutes';
 import projectRoutes from './routes/projectRoutes';
 import githubRoutes from './routes/githubRoutes';
 import authRoutes from './routes/authRoutes';
+import aiRoutes from './routes/aiRoutes';
 
 const app = express();
 
@@ -57,6 +58,7 @@ app.use('/', healthRoutes);
 app.use(`${apiPrefix}/auth`, authRoutes);
 app.use(`${apiPrefix}/projects`, projectRoutes);
 app.use(`${apiPrefix}/github`, githubRoutes);
+app.use(`${apiPrefix}/ai`, aiRoutes);
 
 // Root endpoint
 app.get('/', (_req, res) => {

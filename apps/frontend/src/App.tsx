@@ -1,66 +1,410 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AlertCircle, ArrowRight, CheckCircle2, Loader2, Sparkles, X } from 'lucide-react';
+import {
+  createProject,
+  demoLogin,
+  getHandoverSummary,
+  listProjects,
+  startHandover,
+  submitInterviewAnswer,
+} from './lib/api';
+import type {
+  HandoverDocument,
+  Interview,
+  KnowledgeGap,
+  Project,
+  Session,
+  TranscriptEntry,
+} from './types/handover';
+import { TopControlBar } from './components/TopControlBar';
+import { InterviewPanel } from './components/InterviewPanel';
+import { PlaybookPanel } from './components/PlaybookPanel';
 
-type Project = { id: string; name: string; description?: string | null; status: string; language?: string | null; framework?: string | null; workspace?: { name: string } | null; owner: { name?: string | null; email: string }; _count: { repositories: number; analyses: number; knowledgeGaps: number; risks: number } };
-type Detail = Project & { repositoryUrl?: string | null; defaultBranch: string; repositories: Array<{ id: string; fullName: string; language?: string | null; description?: string | null; defaultBranch: string; ingestions: Array<{ status: string; totalFiles: number; processedFiles: number }>; _count: { files: number } }>; analyses: Array<{ summary?: string | null; architecture?: string | null; modules?: string | null; techDecisions?: string | null }>; knowledgeGaps: Array<{ id: string; title: string; description: string; severity: string; category: string; module?: string | null }>; risks: Array<{ id: string; title: string; description: string; impact: string; mitigation?: string | null; category: string }>; interviews: Array<{ id: string; questions: Array<{ id: string; question: string; answer?: string | null; category: string }> }>; documents: Array<{ id: string; title: string; status: string; markdown?: string | null; evidence: Array<{ id: string; source: string }> }> };
-type Session = { token: string; user: { name?: string | null; email: string } };
-type GitHubConnection = { connected: boolean; login?: string; name?: string | null; avatarUrl?: string | null; scope?: string | null };
-type GitHubRepository = { id: string; name: string; fullName: string; defaultBranch: string; description?: string | null; language?: string | null; isPrivate: boolean };
-type Ingestion = { id: string; repositoryId: string; status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED'; totalFiles: number; processedFiles: number; error?: string | null };
+const SESSION_KEY = 'devhandover-demo-session';
 
-const sessionKey = 'devhandover-demo-session';
-const json = (input?: string | null): unknown => { try { return input ? JSON.parse(input) : null; } catch { return null; } };
-function Badge({ children, tone = 'slate' }: { children: React.ReactNode; tone?: string }) { return <span className={`badge badge-${tone}`}>{children}</span>; }
-function Section({ title, eyebrow, children }: { title: string; eyebrow?: string; children: React.ReactNode }) { return <section className="panel"><div className="section-heading">{eyebrow && <span>{eyebrow}</span>}<h2>{title}</h2></div>{children}</section>; }
+function extractOwnerRepo(input: string): { owner: string; repo: string } | null {
+  const trimmed = input.trim().replace(/\.git$/, '');
+  if (!trimmed) return null;
+  const urlMatch = trimmed.match(/github\.com\/([^/\s]+)\/([^/\s]+)/i);
+  if (urlMatch) return { owner: urlMatch[1], repo: urlMatch[2] };
+  const slashMatch = trimmed.match(/^([^/\s]+)\/([^/\s]+)$/);
+  if (slashMatch) return { owner: slashMatch[1], repo: slashMatch[2] };
+  return null;
+}
 
-function App() {
-  const [session, setSession] = useState<Session | null>(() => { try { const value = sessionStorage.getItem(sessionKey); return value ? JSON.parse(value) : null; } catch { return null; } });
+export function App() {
+  const [session, setSession] = useState<Session | null>(() => {
+    try {
+      const raw = sessionStorage.getItem(SESSION_KEY);
+      return raw ? (JSON.parse(raw) as Session) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const [authLoading, setAuthLoading] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [selected, setSelected] = useState<Detail | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>('');
+  const [repoInput, setRepoInput] = useState<string>('');
+
+  const [knowledgeGaps, setKnowledgeGaps] = useState<KnowledgeGap[]>([]);
+  const [interview, setInterview] = useState<Interview | null>(null);
+  const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
+  const [handoverDocument, setHandoverDocument] = useState<HandoverDocument | null>(null);
+  const [markdownPreview, setMarkdownPreview] = useState<string>('');
+  const [activeQuestionId, setActiveQuestionId] = useState<string | null>(null);
+
+  const [isRunningPipeline, setIsRunningPipeline] = useState(false);
+  const [pipelineMode, setPipelineMode] = useState<'ANALYZE' | 'DEMO' | null>(null);
+  const [isSubmittingAnswer, setIsSubmittingAnswer] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [connection, setConnection] = useState<GitHubConnection | null>(null);
-  const [repositories, setRepositories] = useState<GitHubRepository[]>([]);
-  const [selectedRepository, setSelectedRepository] = useState<GitHubRepository | null>(null);
-  const [ingestion, setIngestion] = useState<Ingestion | null>(null);
 
-  const api = async <T,>(path: string, init: RequestInit = {}): Promise<T> => {
-    const headers = new Headers(init.headers);
-    if (session?.token) headers.set('Authorization', `Bearer ${session.token}`);
-    if (init.body) headers.set('Content-Type', 'application/json');
-    const response = await fetch(path, { ...init, headers });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok || !payload.success) throw new Error(payload.error?.message || `Request failed (${response.status})`);
-    return payload.data as T;
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === selectedProjectId) ?? null,
+    [projects, selectedProjectId]
+  );
+
+  const loadSummary = useCallback(
+    async (token: string, projectId: string) => {
+      try {
+        setError(null);
+        const summary = await getHandoverSummary(token, projectId);
+        setKnowledgeGaps(summary.knowledgeGaps);
+        setInterview(summary.interview);
+        setTranscript(summary.transcript);
+        setHandoverDocument(summary.handoverDocument);
+        setMarkdownPreview(summary.markdownPreview);
+        const firstUnanswered = summary.interview?.questions.find((q) => !q.isAnswered) ?? null;
+        setActiveQuestionId(firstUnanswered?.id ?? null);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to load handover summary.');
+      }
+    },
+    []
+  );
+
+  const loadProjectsAndSummary = useCallback(
+    async (token: string) => {
+      try {
+        setError(null);
+        const list = await listProjects(token);
+        setProjects(list);
+        if (list.length > 0) {
+          const initial = list[0];
+          setSelectedProjectId(initial.id);
+          const parsed = initial.repositoryUrl ? extractOwnerRepo(initial.repositoryUrl) : null;
+          setRepoInput(parsed ? `${parsed.owner}/${parsed.repo}` : '');
+          await loadSummary(token, initial.id);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to load projects.');
+      }
+    },
+    [loadSummary]
+  );
+
+  useEffect(() => {
+    if (!session?.token) return;
+    void loadProjectsAndSummary(session.token);
+  }, [session?.token, loadProjectsAndSummary]);
+
+  const handleDemoLogin = async () => {
+    try {
+      setAuthLoading(true);
+      setError(null);
+      const next = await demoLogin();
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(next));
+      setSession(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Demo login failed.');
+    } finally {
+      setAuthLoading(false);
+    }
   };
 
-  const loadProject = async (id: string) => { try { setLoading(true); setError(null); setSelected(await api<Detail>(`/api/v1/projects/${id}`)); } catch (err) { setError(err instanceof Error ? err.message : 'Unable to load project details.'); } finally { setLoading(false); } };
-  const loadDashboard = async () => { try { setLoading(true); setError(null); const result = await api<Project[]>('/api/v1/projects?limit=20'); setProjects(result); if (result[0]) await loadProject(result[0].id); } catch (err) { setError(err instanceof Error ? err.message : 'Unable to load dashboard data.'); } finally { setLoading(false); } };
-  const loadConnection = async () => { try { const next = await api<GitHubConnection>('/api/v1/github/connection'); setConnection(next); if (!next.connected) { setRepositories([]); setSelectedRepository(null); } return next; } catch (err) { setError(err instanceof Error ? err.message : 'Unable to load GitHub connection.'); return null; } };
-  const loadRepositories = async () => { try { setLoading(true); const results = await api<GitHubRepository[]>('/api/v1/github/repositories?perPage=30'); setRepositories(results); } catch (err) { setError(err instanceof Error ? err.message : 'Unable to load GitHub repositories.'); } finally { setLoading(false); } };
-  const login = async () => { try { setLoading(true); setError(null); const response = await fetch('/api/v1/auth/demo-login', { method: 'POST' }); const payload = await response.json(); if (!response.ok || !payload.success) throw new Error(payload.error?.message || 'Demo login failed.'); const next = payload.data as Session; sessionStorage.setItem(sessionKey, JSON.stringify(next)); setSession(next); } catch (err) { setError(err instanceof Error ? err.message : 'Demo login failed.'); } finally { setLoading(false); } };
-  const connectGitHub = async () => { try { setLoading(true); setError(null); const redirectUri = `${window.location.origin}/github/callback`; const result = await api<{ authUrl: string }>(`/api/v1/github/auth?redirectUri=${encodeURIComponent(redirectUri)}`); window.location.assign(result.authUrl); } catch (err) { setError(err instanceof Error ? err.message : 'Unable to start GitHub connection.'); setLoading(false); } };
-  const disconnectGitHub = async () => { try { setLoading(true); await api<unknown>('/api/v1/github/connection', { method: 'DELETE' }); setConnection({ connected: false }); setRepositories([]); setSelectedRepository(null); setIngestion(null); setNotice('GitHub account disconnected.'); } catch (err) { setError(err instanceof Error ? err.message : 'Unable to disconnect GitHub.'); } finally { setLoading(false); } };
-  const startIngestion = async () => { if (!selectedRepository) return; try { setLoading(true); setError(null); const [owner, repo] = selectedRepository.fullName.split('/'); const result = await api<{ ingestionId: string; repositoryId: string; status: Ingestion['status'] }>(`/api/v1/github/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/ingest`, { method: 'POST', body: JSON.stringify({ branch: selectedRepository.defaultBranch, projectId: selected?.id }) }); setIngestion({ id: result.ingestionId, repositoryId: result.repositoryId, status: result.status, totalFiles: 0, processedFiles: 0 }); setNotice(`Ingestion started for ${selectedRepository.fullName}.`); } catch (err) { setError(err instanceof Error ? err.message : 'Unable to start ingestion.'); } finally { setLoading(false); } };
-  const startAnalysis = async () => { if (!selected) return; try { setLoading(true); setError(null); const result = await api<{ analyzedFiles: number }>(`/api/v1/projects/${selected.id}/analyze`, { method: 'POST' }); setNotice(`Evidence-grounded analysis completed using ${result.analyzedFiles} stored files.`); await loadProject(selected.id); } catch (err) { setError(err instanceof Error ? err.message : 'Unable to analyze this project.'); } finally { setLoading(false); } };
+  const handleSignOut = () => {
+    sessionStorage.removeItem(SESSION_KEY);
+    setSession(null);
+    setProjects([]);
+    setSelectedProjectId('');
+    setKnowledgeGaps([]);
+    setInterview(null);
+    setTranscript([]);
+    setHandoverDocument(null);
+    setMarkdownPreview('');
+    setNotice(null);
+    setError(null);
+  };
 
-  useEffect(() => { if (!session) return; const params = new URLSearchParams(window.location.search); const callback = window.location.pathname === '/github/callback'; if (callback || params.has('connected') || params.has('error')) { if (params.get('error')) setError(`GitHub connection failed: ${params.get('error')}`); else if (params.get('connected') === 'true') setNotice('GitHub connection completed.'); window.history.replaceState({}, '', '/'); } void loadDashboard(); void loadConnection(); }, [session?.token]);
-  useEffect(() => { if (!connection?.connected) return; void loadRepositories(); }, [connection?.connected]);
-  useEffect(() => { if (!ingestion || !['PENDING', 'PROCESSING'].includes(ingestion.status)) return; const interval = window.setInterval(() => { void api<Ingestion>(`/api/v1/github/ingestions/${ingestion.id}`).then(setIngestion).catch(err => setError(err instanceof Error ? err.message : 'Unable to update ingestion.')); }, 1500); return () => window.clearInterval(interval); }, [ingestion?.id, ingestion?.status, session?.token]);
-  const totals = useMemo(() => projects.reduce((acc, project) => ({ gaps: acc.gaps + project._count.knowledgeGaps, risks: acc.risks + project._count.risks, repos: acc.repos + project._count.repositories }), { gaps: 0, risks: 0, repos: 0 }), [projects]);
+  const handleSelectProject = (projectId: string) => {
+    setSelectedProjectId(projectId);
+    const proj = projects.find((p) => p.id === projectId);
+    const parsed = proj?.repositoryUrl ? extractOwnerRepo(proj.repositoryUrl) : null;
+    setRepoInput(parsed ? `${parsed.owner}/${parsed.repo}` : '');
+    if (session?.token && projectId) {
+      void loadSummary(session.token, projectId);
+    }
+  };
 
-  if (!session) return <main className="login-shell"><div className="login-card"><div className="brand-mark">DH</div><p className="eyebrow">HACKATHON MVP · DEMO WORKSPACE</p><h1>Make project knowledge survive the handover.</h1><p>Explore a seeded checkout platform with repository evidence, architecture findings, risks, interview answers, and a published handover brief.</p>{error && <div className="notice error">{error}</div>}<button className="primary-button" onClick={() => void login()} disabled={loading}>{loading ? 'Starting demo…' : 'Continue as demo user'} <span>→</span></button><small>Runs against your local DevHandover AI API.</small></div></main>;
+  const handleCreateProject = async (name: string) => {
+    if (!session?.token) return;
+    try {
+      setError(null);
+      const parsed = extractOwnerRepo(repoInput);
+      const created = await createProject(session.token, {
+        name,
+        repositoryUrl: parsed ? `https://github.com/${parsed.owner}/${parsed.repo}` : undefined,
+      });
+      setProjects((prev) => [created, ...prev]);
+      setSelectedProjectId(created.id);
+      setKnowledgeGaps([]);
+      setInterview(null);
+      setTranscript([]);
+      setHandoverDocument(null);
+      setMarkdownPreview('');
+      setActiveQuestionId(null);
+      setNotice(`Project "${created.name}" created. Run Instant Demo or Analyze Repo to begin.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to create project.');
+    }
+  };
 
-  const analysis = selected?.analyses[0];
-  const percentage = ingestion?.totalFiles ? Math.round((ingestion.processedFiles / ingestion.totalFiles) * 100) : 0;
-  return <main className="app-shell"><header className="topbar"><div className="brand"><div className="brand-mark">DH</div><div><strong>DevHandover AI</strong><span>Knowledge continuity workspace</span></div></div><div className="user-area"><Badge tone="green">Demo mode</Badge><span>{session.user.name || session.user.email}</span><button className="text-button" onClick={() => { sessionStorage.removeItem(sessionKey); setSession(null); setSelected(null); }}>Sign out</button></div></header><div className="dashboard-layout"><aside className="sidebar"><p className="eyebrow">WORKSPACE</p><h2>Atlas Engineering</h2><div className="nav-label">Projects</div>{projects.map(project => <button key={project.id} className={`project-nav ${selected?.id === project.id ? 'active' : ''}`} onClick={() => void loadProject(project.id)}><span>{project.name}</span><small>{project.status}</small></button>)}<div className="sidebar-foot">Live data · SQLite demo</div></aside><div className="content">{error && <div className="notice error">{error}</div>}{notice && <div className="notice">{notice}</div>}{loading && !selected && <div className="notice">Loading workspace data…</div>}{selected && <><div className="hero"><div><p className="eyebrow">PROJECT HANDOVER</p><h1>{selected.name}</h1><p>{selected.description}</p><div className="hero-meta"><Badge tone="blue">{selected.status}</Badge><span>{selected.language} · {selected.framework}</span><span>Owner: {selected.owner.name || selected.owner.email}</span></div></div><div className="hero-actions"><button className="secondary-button" onClick={() => void startAnalysis()} disabled={loading}>Analyze project</button><button className="secondary-button" onClick={() => void loadDashboard()}>Refresh data</button></div></div>
-    <Section eyebrow="GITHUB INTEGRATION" title="Repository connection"><div className="github-connection">{connection?.connected ? <><div><strong>{connection.name || connection.login}</strong><p>Connected as @{connection.login}. Repository access is scoped to this account.</p></div><button className="secondary-button" onClick={() => void disconnectGitHub()} disabled={loading}>Disconnect</button></> : <><div><strong>Connect a GitHub account</strong><p>Authorize DevHandover AI to list repositories and ingest selected source files.</p></div><button className="primary-button compact" onClick={() => void connectGitHub()} disabled={loading}>Connect GitHub <span>→</span></button></>}</div>{connection?.connected && <div className="repository-workflow"><div className="repository-picker">{repositories.length ? repositories.map(repo => <button key={repo.id} className={`repository-choice ${selectedRepository?.id === repo.id ? 'selected' : ''}`} onClick={() => setSelectedRepository(repo)}><strong>{repo.fullName}</strong><span>{repo.language || 'Codebase'} · {repo.defaultBranch}{repo.isPrivate ? ' · private' : ''}</span></button>) : <p>Loading accessible repositories…</p>}</div>{selectedRepository && <div className="ingestion-action"><div><strong>{selectedRepository.fullName}</strong><p>Ingest the selected repository into {selected.name}.</p></div><button className="secondary-button" onClick={() => void startIngestion()} disabled={loading || ['PENDING', 'PROCESSING'].includes(ingestion?.status || '')}>Start ingestion</button></div>}{ingestion && <div className="ingestion-live"><Badge tone={ingestion.status === 'FAILED' ? 'red' : ingestion.status === 'COMPLETED' ? 'green' : 'blue'}>{ingestion.status}</Badge><span>{ingestion.totalFiles ? `${ingestion.processedFiles} / ${ingestion.totalFiles} files · ${percentage}%` : 'Preparing repository tree…'}</span>{ingestion.error && <span className="ingestion-error">{ingestion.error}</span>}</div>}</div>}</Section>
-    <div className="metric-grid"><div className="metric"><span>Repository files</span><strong>{selected.repositories.reduce((sum, repo) => sum + repo._count.files, 0)}</strong><small>{totals.repos} connected repository</small></div><div className="metric"><span>Knowledge gaps</span><strong>{selected.knowledgeGaps.length}</strong><small>Prioritized handover work</small></div><div className="metric"><span>Open risks</span><strong>{selected.risks.length}</strong><small>Requires successor attention</small></div><div className="metric"><span>Interview coverage</span><strong>{selected.interviews.reduce((sum, interview) => sum + interview.questions.length, 0)}</strong><small>Answered questions</small></div></div>
-    <div className="two-column"><Section eyebrow="REPOSITORY" title="Codebase context"><div className="repository-list">{selected.repositories.map(repo => <div className="repository-row" key={repo.id}><div><strong>{repo.fullName}</strong><p>{repo.description || 'Repository connected to this project.'}</p></div><div><Badge tone="violet">{repo.language || 'Codebase'}</Badge><small>{repo.defaultBranch}</small></div></div>)}</div></Section><Section eyebrow="INGESTION" title="Repository ingestion"><div className="ingestion"><div className="progress-track"><span /></div><div><strong>{selected.repositories[0]?.ingestions[0]?.status || 'Not started'}</strong><p>{selected.repositories[0]?.ingestions[0] ? `${selected.repositories[0].ingestions[0].processedFiles} of ${selected.repositories[0].ingestions[0].totalFiles} repository files are indexed.` : 'No ingestion has been recorded.'}</p></div></div></Section></div>
-    <Section eyebrow="ARCHITECTURE RECONSTRUCTION" title="What the system is doing"><p className="analysis-summary">{analysis?.summary || 'Analysis is not available yet.'}</p><div className="architecture-grid"><JsonList title="Core modules" value={analysis?.modules} /><JsonList title="Technical decisions" value={analysis?.techDecisions} /><JsonList title="System layers" value={analysis?.architecture} /></div></Section>
-    <div className="two-column"><Section eyebrow="KNOWLEDGE GAPS" title="What needs to be transferred"><div className="stack-list">{selected.knowledgeGaps.map(gap => <article key={gap.id}><div><Badge tone={gap.severity === 'HIGH' ? 'red' : 'amber'}>{gap.severity}</Badge><h3>{gap.title}</h3><p>{gap.description}</p></div><small>{gap.module || gap.category}</small></article>)}</div></Section><Section eyebrow="PROJECT RISKS" title="Continuity watchlist"><div className="stack-list">{selected.risks.map(risk => <article key={risk.id}><div><Badge tone="red">{risk.impact} impact</Badge><h3>{risk.title}</h3><p>{risk.description}</p><em>Mitigation: {risk.mitigation || 'Not defined'}</em></div><small>{risk.category}</small></article>)}</div></Section></div>
-    <div className="two-column"><Section eyebrow="KNOWLEDGE INTERVIEW" title="Captured answers"><div className="interview-list">{selected.interviews.flatMap(interview => interview.questions.map((question, index) => <article key={question.id}><span>Q{index + 1}</span><div><h3>{question.question}</h3><p>{question.answer || 'Awaiting answer'}</p></div></article>))}</div></Section><Section eyebrow="HANDOVER DOCUMENT" title="Published brief"><div className="document-list">{selected.documents.map(document => <article key={document.id}><div><Badge tone="green">{document.status}</Badge><h3>{document.title}</h3><p>{document.markdown || 'No rendered summary available.'}</p><small>{document.evidence.length} linked evidence source{document.evidence.length === 1 ? '' : 's'}</small></div></article>)}</div></Section></div>
-  </>}</div></div></main>;
+  const runPipeline = async (useMock: boolean) => {
+    if (!session?.token || !selectedProjectId) return;
+
+    let repoOwner: string | undefined;
+    let repoName: string | undefined;
+
+    if (!useMock && repoInput.trim()) {
+      const parsed = extractOwnerRepo(repoInput);
+      if (!parsed) {
+        setError('Enter a valid GitHub repository in owner/repo format (e.g. rjshekhar887/DevHandover-AI).');
+        return;
+      }
+      repoOwner = parsed.owner;
+      repoName = parsed.repo;
+    }
+
+    try {
+      setIsRunningPipeline(true);
+      setPipelineMode(useMock ? 'DEMO' : 'ANALYZE');
+      setError(null);
+      setNotice(null);
+
+      const result = await startHandover(session.token, {
+        projectId: selectedProjectId,
+        repoOwner,
+        repoName,
+        useMock,
+        heuristicsOnly: useMock,
+      });
+
+      setKnowledgeGaps(result.knowledgeGaps);
+      setInterview(result.interview);
+      const firstUnanswered = result.interview.questions.find((q) => !q.isAnswered) ?? null;
+      setActiveQuestionId(firstUnanswered?.id ?? null);
+
+      await loadSummary(session.token, selectedProjectId);
+
+      setNotice(
+        useMock
+          ? `Instant demo ready: ${result.knowledgeGaps.length} gaps detected and ${result.interview.questions.length} interview questions generated.`
+          : `Analyzed ${result.context.repository.fullName} (${result.context.fileCount} files) using ${result.gapDetectionMode} mode.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Handover pipeline failed.');
+    } finally {
+      setIsRunningPipeline(false);
+      setPipelineMode(null);
+    }
+  };
+
+  const handleSubmitAnswer = async (questionId: string, answerText: string) => {
+    if (!session?.token || !interview) return;
+    try {
+      setIsSubmittingAnswer(true);
+      setError(null);
+
+      const result = await submitInterviewAnswer(session.token, interview.id, {
+        questionId,
+        answerText,
+        updateHandoverDraft: true,
+      });
+
+      setInterview(result.interview);
+      setTranscript(result.transcript);
+      if (result.handoverDocument) {
+        setHandoverDocument(result.handoverDocument);
+        if (result.handoverDocument.markdown) {
+          setMarkdownPreview(result.handoverDocument.markdown);
+        }
+      }
+
+      const nextUnanswered = result.interview.questions.find((q) => !q.isAnswered) ?? null;
+      setActiveQuestionId(nextUnanswered?.id ?? null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save interview answer.');
+    } finally {
+      setIsSubmittingAnswer(false);
+    }
+  };
+
+  // Metrics
+  const totalQuestions = interview?.questions.length ?? 0;
+  const answeredQuestions = interview?.questions.filter((q) => q.isAnswered).length ?? 0;
+  const interviewProgress =
+    totalQuestions > 0 ? Math.round((answeredQuestions / totalQuestions) * 100) : 0;
+
+  const readinessScore = useMemo(() => {
+    let score = 0;
+    if (knowledgeGaps.length > 0) score += 20;
+    if (totalQuestions > 0) {
+      score += Math.round((answeredQuestions / totalQuestions) * 60);
+    }
+    if (handoverDocument?.markdown || answeredQuestions > 0) {
+      score += 20;
+    }
+    return Math.min(100, score);
+  }, [knowledgeGaps.length, totalQuestions, answeredQuestions, handoverDocument?.markdown]);
+
+  // Auth Gate (Demo Sign-in)
+  if (!session) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-slate-950 px-4 py-12">
+        <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 p-8 shadow-2xl shadow-black/50 backdrop-blur">
+          <div className="mb-6 flex items-center gap-3">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 font-mono text-sm font-bold text-white shadow-lg shadow-indigo-500/25">
+              DH
+            </div>
+            <div>
+              <p className="font-mono text-[11px] font-semibold uppercase tracking-widest text-indigo-400">
+                DevHandover AI
+              </p>
+              <h1 className="text-lg font-bold tracking-tight text-slate-50">
+                Knowledge Handover Studio
+              </h1>
+            </div>
+          </div>
+
+          <p className="mb-6 text-sm leading-relaxed text-slate-400">
+            Turn tribal codebase knowledge into a verified successor playbook. Detect undocumented risks, run an AI-led exit interview, and watch your Markdown handover brief write itself live.
+          </p>
+
+          {error && (
+            <div className="mb-4 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void handleDemoLogin()}
+            disabled={authLoading}
+            className="flex w-full items-center justify-between rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-5 py-3.5 text-sm font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:from-indigo-500 hover:to-violet-500 disabled:opacity-60"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Sparkles className="h-4 w-4" />
+              {authLoading ? 'Signing in to demo workspace…' : 'Enter Demo Studio'}
+            </span>
+            {authLoading ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <ArrowRight className="h-4 w-4" />
+            )}
+          </button>
+
+          <p className="mt-4 text-center text-[11px] text-slate-500">
+            Connects to your local Express API via <code className="font-mono text-slate-400">/api/v1/auth/demo-login</code>
+          </p>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <div className="flex min-h-screen flex-col bg-slate-950 text-slate-100">
+      <TopControlBar
+        user={session.user}
+        projects={projects}
+        selectedProjectId={selectedProjectId}
+        onSelectProject={handleSelectProject}
+        onCreateProject={handleCreateProject}
+        repoInput={repoInput}
+        onRepoInputChange={setRepoInput}
+        onAnalyzeRepo={() => void runPipeline(false)}
+        onRunInstantDemo={() => void runPipeline(true)}
+        isRunningPipeline={isRunningPipeline}
+        pipelineMode={pipelineMode}
+        gapsCount={knowledgeGaps.length}
+        interviewProgress={interviewProgress}
+        readinessScore={readinessScore}
+        onSignOut={handleSignOut}
+      />
+
+      {/* Toast / Status Banners */}
+      {(error || notice) && (
+        <div className="mx-auto w-full max-w-[1680px] px-4 pt-3 lg:px-6">
+          {error && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                <span>{error}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="text-rose-300 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+          {notice && !error && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3.5 py-2 text-xs text-indigo-200">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-indigo-400" />
+                <span>{notice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="text-indigo-300 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Main Split-Screen Studio */}
+      <main className="mx-auto grid w-full max-w-[1680px] flex-1 grid-cols-1 gap-4 p-4 lg:h-[calc(100vh-124px)] lg:grid-cols-12 lg:px-6 lg:py-4">
+        <div className="min-h-0 lg:col-span-5">
+          <InterviewPanel
+            knowledgeGaps={knowledgeGaps}
+            interview={interview}
+            activeQuestionId={activeQuestionId}
+            onSelectQuestion={setActiveQuestionId}
+            onSubmitAnswer={handleSubmitAnswer}
+            isSubmittingAnswer={isSubmittingAnswer}
+            isRunningPipeline={isRunningPipeline}
+          />
+        </div>
+
+        <div className="min-h-0 lg:col-span-7">
+          <PlaybookPanel
+            projectName={selectedProject?.name || 'DevHandover'}
+            markdownPreview={markdownPreview}
+            transcript={transcript}
+            knowledgeGaps={knowledgeGaps}
+            documentStatus={handoverDocument?.status}
+          />
+        </div>
+      </main>
+    </div>
+  );
 }
-function JsonList({ title, value }: { title: string; value?: string | null }) { const parsed = json(value); const entries = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? Object.entries(parsed as Record<string, unknown>).map(([name, detail]) => ({ name, detail: Array.isArray(detail) ? detail.join(', ') : String(detail) })) : []; return <div className="architecture-card"><h3>{title}</h3>{entries.length ? <ul>{entries.map((entry, index) => <li key={index}>{typeof entry === 'string' ? entry : <><strong>{String((entry as Record<string, unknown>).name || (entry as Record<string, unknown>).decision || 'System')}</strong><span>{String((entry as Record<string, unknown>).responsibility || (entry as Record<string, unknown>).rationale || (entry as Record<string, unknown>).detail || '')}</span></>}</li>)}</ul> : <p>No structured findings yet.</p>}</div>; }
+
 export default App;
