@@ -13,7 +13,7 @@ const { githubServiceMock } = vi.hoisted(() => ({
     upsertGitHubConnection: vi.fn(),
     getGitHubConnection: vi.fn(),
     deleteGitHubConnection: vi.fn(),
-    decryptToken: vi.fn(),
+    resolveGitHubToken: vi.fn(),
     fetchUserRepositories: vi.fn(),
     fetchRepository: vi.fn(),
     fetchRepositoryTree: vi.fn(),

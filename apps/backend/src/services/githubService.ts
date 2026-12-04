@@ -7,11 +7,6 @@ import { config } from '../config';
 import { prisma } from '../prisma/client';
 import { logger } from '../utils/logger';
 import { UnauthorizedError, BadRequestError, ServiceUnavailableError, InternalServerError } from '../utils/errors';
-import {
-  decryptToken as decryptEncryptedToken,
-  encryptToken as encryptTokenWithAad,
-  type TokenEncryptionContext,
-} from './tokenEncryption';
 
 // Types
 export interface GitHubTokenResponse {
@@ -176,7 +171,10 @@ export async function fetchGitHubEmails(accessToken: string): Promise<Array<{ em
 }
 
 /**
- * Store or update GitHub connection for a user
+ * Store or update GitHub connection for a user.
+ *
+ * Hackathon MVP: tokens are stored as-is (no envelope encryption). For demos,
+ * prefer the single `GITHUB_PAT` from `.env` instead of persisting OAuth tokens.
  */
 export async function upsertGitHubConnection(
   userId: string,
@@ -184,30 +182,6 @@ export async function upsertGitHubConnection(
   accessToken: string,
   scope: string
 ): Promise<void> {
-  const encryptionConfig = config.TOKEN_ENCRYPTION;
-  if (!encryptionConfig) {
-    throw new InternalServerError('GitHub token encryption is not configured');
-  }
-
-  const connectionContext: TokenEncryptionContext = {
-    entity: 'GitHubConnection',
-    userId,
-    field: 'accessToken',
-  };
-  const userContext: TokenEncryptionContext = {
-    entity: 'User',
-    userId,
-    field: 'accessToken',
-  };
-  let connectionToken: string;
-  let userToken: string;
-  try {
-    connectionToken = encryptTokenWithAad(accessToken, encryptionConfig, connectionContext);
-    userToken = encryptTokenWithAad(accessToken, encryptionConfig, userContext);
-  } catch {
-    throw new InternalServerError('Unable to secure GitHub connection');
-  }
-
   try {
     await prisma.$transaction(async (tx) => {
       await tx.gitHubConnection.upsert({
@@ -218,7 +192,7 @@ export async function upsertGitHubConnection(
           name: githubUser.name,
           email: githubUser.email,
           avatarUrl: githubUser.avatar_url,
-          accessToken: connectionToken,
+          accessToken,
           scope,
           tokenType: 'bearer',
           connectedAt: new Date(),
@@ -231,7 +205,7 @@ export async function upsertGitHubConnection(
           name: githubUser.name,
           email: githubUser.email,
           avatarUrl: githubUser.avatar_url,
-          accessToken: connectionToken,
+          accessToken,
           scope,
           tokenType: 'bearer',
         },
@@ -243,7 +217,6 @@ export async function upsertGitHubConnection(
           githubId: githubUser.id.toString(),
           githubLogin: githubUser.login,
           avatarUrl: githubUser.avatar_url,
-          accessToken: userToken,
         },
       });
     });
@@ -251,7 +224,7 @@ export async function upsertGitHubConnection(
     logger.error('GitHub connection persistence failed', {
       errorType: error instanceof Error ? error.name : 'UnknownError',
     });
-    throw new InternalServerError('Unable to persist GitHub connection securely');
+    throw new InternalServerError('Unable to persist GitHub connection');
   }
 }
 
@@ -285,23 +258,26 @@ export async function deleteGitHubConnection(userId: string): Promise<void> {
 }
 
 /**
- * Decrypt a stored GitHub connection token using its owning platform user ID.
+ * Resolve the GitHub access token to use for API calls.
+ * Uses the stored connection token when present, otherwise falls back to the
+ * single `GITHUB_PAT` configured in `.env` (hackathon demo mode).
  */
-export function decryptToken(encryptedToken: string, userId: string): string {
-  const encryptionConfig = config.TOKEN_ENCRYPTION;
-  if (!encryptionConfig) {
-    throw new InternalServerError('GitHub token encryption is not configured');
+export function resolveGitHubToken(storedToken?: string | null): string {
+  const token = storedToken || config.GITHUB_PAT;
+  if (!token) {
+    throw new UnauthorizedError('No GitHub token available. Connect GitHub or set GITHUB_PAT in .env');
   }
+  return token;
+}
 
-  try {
-    return decryptEncryptedToken(encryptedToken, encryptionConfig, {
-      entity: 'GitHubConnection',
-      userId,
-      field: 'accessToken',
-    });
-  } catch {
-    throw new InternalServerError('Unable to access GitHub connection securely');
+/**
+ * Get the demo Personal Access Token from `.env`.
+ */
+export function getDemoGitHubToken(): string {
+  if (!config.GITHUB_PAT) {
+    throw new ServiceUnavailableError('GITHUB_PAT is not configured. Add a Personal Access Token to .env');
   }
+  return config.GITHUB_PAT;
 }
 
 /**

@@ -21,7 +21,7 @@ const { prismaMock, githubServiceMock, ingestionServiceMock } = vi.hoisted(() =>
   },
   githubServiceMock: {
     getGitHubConnection: vi.fn(),
-    decryptToken: vi.fn(),
+    resolveGitHubToken: vi.fn(),
     fetchRepository: vi.fn(),
   },
   ingestionServiceMock: {
@@ -57,7 +57,7 @@ vi.mock('../services/githubService', () => ({
   upsertGitHubConnection: vi.fn(),
   getGitHubConnection: githubServiceMock.getGitHubConnection,
   deleteGitHubConnection: vi.fn(),
-  decryptToken: githubServiceMock.decryptToken,
+  resolveGitHubToken: githubServiceMock.resolveGitHubToken,
   fetchUserRepositories: vi.fn(),
   fetchRepository: githubServiceMock.fetchRepository,
   fetchRepositoryTree: vi.fn(),
@@ -136,7 +136,7 @@ describe('GitHub ingestion project authorization', () => {
       id: 'connection-a',
       accessToken: 'test-token',
     });
-    githubServiceMock.decryptToken.mockReturnValue('test-token');
+    githubServiceMock.resolveGitHubToken.mockReturnValue('test-token');
     ingestionServiceMock.startRepositoryIngestion.mockResolvedValue({
       id: 'ingestion-a',
       status: 'PROCESSING',
@@ -159,8 +159,7 @@ describe('GitHub ingestion project authorization', () => {
     expect(response.status).toBe(202);
     expect(payload.data.repositoryId).toBe(REPOSITORY_ID);
     expect(JSON.stringify(payload)).not.toContain('test-token');
-    expect(JSON.stringify(payload)).not.toContain('gh-token:v2:');
-    expect(githubServiceMock.decryptToken).toHaveBeenCalledWith('test-token', USER_A);
+    expect(githubServiceMock.resolveGitHubToken).toHaveBeenCalledWith('test-token');
     expect(prismaMock.repository.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({
         id: REPOSITORY_ID,
@@ -205,9 +204,9 @@ describe('GitHub ingestion project authorization', () => {
     expect(ingestionServiceMock.startRepositoryIngestion).not.toHaveBeenCalled();
   });
 
-  it('does not call GitHub or ingestion services when token decryption fails', async () => {
-    githubServiceMock.decryptToken.mockImplementation(() => {
-      throw new Error('Unable to access GitHub connection securely');
+  it('does not call GitHub or ingestion services when no token can be resolved', async () => {
+    githubServiceMock.resolveGitHubToken.mockImplementation(() => {
+      throw new Error('No GitHub token available');
     });
 
     const response = await request();

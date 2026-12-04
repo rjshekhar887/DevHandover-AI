@@ -61,7 +61,7 @@ The GitHub integration follows a service-oriented design:
    - User profile and email fetching
    - Repository listing with pagination
    - Repository tree and file content fetching
-   - Secure token storage (encrypted)
+   - Token resolution: stored OAuth token, or a single `GITHUB_PAT` from `.env` (hackathon demo)
 
 2. **ingestionService.ts** - Handles repository ingestion:
    - Repository tree traversal with recursive fetching
@@ -75,7 +75,7 @@ The GitHub integration follows a service-oriented design:
 
 3. **Security Considerations**:
    - OAuth state parameter with 10-minute expiry
-   - GitHub token persistence uses versioned AES-256-GCM envelopes with record-specific authenticated context; existing records require a coordinated migration before deploying the strict encrypted read path
+   - Hackathon MVP: GitHub access uses a single `.env` Personal Access Token (`GITHUB_PAT`); no token encryption/migration tooling
    - Tokens never exposed to frontend
    - Rate limit handling with retry logic
    - Input validation on all GitHub API parameters
@@ -157,7 +157,7 @@ User ◄──────► WorkspaceMember ◄──────► Workspace
 
 | Model | Purpose | Key Fields |
 |-------|---------|------------|
-| `GitHubConnection` | GitHub OAuth connection | userId, githubId, login, accessToken (encrypted), scope, connectedAt |
+| `GitHubConnection` | GitHub OAuth connection | userId, githubId, login, accessToken, scope, connectedAt |
 | `Repository` | GitHub repository metadata | githubId, fullName, url, cloneUrl, defaultBranch, language, isPrivate, githubConnectionId |
 | `RepositoryFile` | Ingested file metadata | repositoryId, path, name, extension, size, language, content, contentHash, isBinary, isTest, isConfig, isDocumentation |
 | `RepositoryIngestion` | Ingestion job tracking | repositoryId, status (PENDING/PROCESSING/COMPLETED/FAILED), totalFiles, processedFiles, totalSize, processedSize, error, startedAt, completedAt |
@@ -169,7 +169,7 @@ User ◄──────► WorkspaceMember ◄──────► Workspace
 | Model | Purpose | Key Fields |
 |-------|---------|------------|
 | `User` | Platform users | email, githubId, githubLogin, accessToken (legacy) |
-| `GitHubConnection` | GitHub OAuth connection | userId, githubId, login, accessToken (encrypted), scope, connectedAt |
+| `GitHubConnection` | GitHub OAuth connection | userId, githubId, login, accessToken, scope, connectedAt |
 | `Workspace` | Team/organization | name, description |
 | `Project` | Software project | name, status, repositoryUrl, ownerId |
 | `Repository` | GitHub repository | githubId, fullName, url, cloneUrl, defaultBranch, language, isPrivate, projectId, githubConnectionId |
@@ -279,7 +279,6 @@ All logs are JSON-structured with consistent fields:
 - JWT authentication middleware
 - API key management for LLM providers
 - Audit logging for sensitive operations
-- Encryption at rest for GitHub tokens
 
 ## Scalability Considerations
 

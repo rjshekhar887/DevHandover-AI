@@ -21,10 +21,7 @@ const { configMock, prismaMock } = vi.hoisted(() => ({
     JWT_SECRET: 'test-secret',
     JWT_EXPIRES_IN: '7d',
     LOG_LEVEL: 'info' as const,
-    TOKEN_ENCRYPTION: {
-      activeKeyId: 'test-key',
-      keys: new Map([['test-key', Buffer.alloc(32, 7)]]),
-    },
+    GITHUB_PAT: undefined as string | undefined,
   },
   prismaMock: {
     gitHubConnection: {
@@ -53,11 +50,10 @@ vi.mock('../utils/logger', () => ({
 import {
   generateOAuthState,
   buildOAuthUrl,
-  decryptToken,
+  resolveGitHubToken,
   upsertGitHubConnection,
   deleteGitHubConnection,
 } from './githubService';
-import { decryptToken as decryptEncryptedToken } from './tokenEncryption';
 import { logger } from '../utils/logger';
 import {
   shouldExcludeFile,
@@ -100,7 +96,7 @@ describe('GitHub Service', () => {
     });
   });
 
-  describe('encrypted token persistence', () => {
+  describe('token persistence (hackathon MVP, .env PAT fallback)', () => {
     const userId = 'platform-user-42';
     const token = 'synthetic-unit-test-token';
     const githubUser = {
@@ -112,30 +108,14 @@ describe('GitHub Service', () => {
       html_url: 'https://github.com/test-user',
     };
 
-    it('persists separately encrypted values with the correct AAD in one transaction', async () => {
+    it('persists the connection token and profile in one transaction without logging it', async () => {
       await upsertGitHubConnection(userId, githubUser, token, 'repo');
 
       expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
       const connectionData = prismaMock.gitHubConnection.upsert.mock.calls[0][0];
-      const userData = prismaMock.user.update.mock.calls[0][0];
-      const connectionEnvelope = connectionData.create.accessToken;
-      const userEnvelope = userData.data.accessToken;
-
-      expect(connectionEnvelope).toMatch(/^gh-token:v2:/);
-      expect(userEnvelope).toMatch(/^gh-token:v2:/);
-      expect(connectionEnvelope).not.toBe(userEnvelope);
-      expect(connectionEnvelope).not.toContain(token);
-      expect(userEnvelope).not.toContain(token);
-      expect(decryptEncryptedToken(connectionEnvelope, configMock.TOKEN_ENCRYPTION, {
-        entity: 'GitHubConnection',
-        userId,
-        field: 'accessToken',
-      })).toBe(token);
-      expect(decryptEncryptedToken(userEnvelope, configMock.TOKEN_ENCRYPTION, {
-        entity: 'User',
-        userId,
-        field: 'accessToken',
-      })).toBe(token);
+      expect(connectionData.create.accessToken).toBe(token);
+      expect(connectionData.update.accessToken).toBe(token);
+      expect(prismaMock.user.update.mock.calls[0][0].data.githubLogin).toBe('test-user');
       const loggedValues = JSON.stringify([
         vi.mocked(logger.error).mock.calls,
         vi.mocked(logger.warn).mock.calls,
@@ -143,59 +123,35 @@ describe('GitHub Service', () => {
         vi.mocked(logger.debug).mock.calls,
       ]);
       expect(loggedValues).not.toContain(token);
-      expect(loggedValues).not.toContain(connectionEnvelope);
-      expect(loggedValues).not.toContain(userEnvelope);
-      expect(loggedValues).not.toContain(configMock.TOKEN_ENCRYPTION.keys.get('test-key')?.toString('base64'));
-    });
-
-    it('replaces both encrypted values on reconnection', async () => {
-      await upsertGitHubConnection(userId, githubUser, token, 'repo');
-      await upsertGitHubConnection(userId, githubUser, 'replacement-unit-token', 'repo');
-
-      expect(prismaMock.$transaction).toHaveBeenCalledTimes(2);
-      expect(prismaMock.gitHubConnection.upsert.mock.calls[1][0].update.accessToken)
-        .not.toBe(prismaMock.gitHubConnection.upsert.mock.calls[0][0].update.accessToken);
-      expect(prismaMock.user.update.mock.calls[1][0].data.accessToken)
-        .not.toBe(prismaMock.user.update.mock.calls[0][0].data.accessToken);
     });
 
     it('propagates either write failure from the encompassing transaction', async () => {
       prismaMock.user.update.mockRejectedValueOnce(new Error('synthetic write failure'));
 
       await expect(upsertGitHubConnection(userId, githubUser, token, 'repo'))
-        .rejects.toThrow('Unable to persist GitHub connection securely');
+        .rejects.toThrow('Unable to persist GitHub connection');
       expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
       expect(JSON.stringify(vi.mocked(logger.error).mock.calls)).not.toContain(token);
     });
 
-    it('does not attempt the legacy user write when the connection write fails', async () => {
+    it('does not attempt the user write when the connection write fails', async () => {
       prismaMock.gitHubConnection.upsert.mockRejectedValueOnce(new Error('synthetic connection failure'));
 
       await expect(upsertGitHubConnection(userId, githubUser, token, 'repo'))
-        .rejects.toThrow('Unable to persist GitHub connection securely');
+        .rejects.toThrow('Unable to persist GitHub connection');
       expect(prismaMock.user.update).not.toHaveBeenCalled();
-      expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
     });
 
-    it('fails closed for missing keys, wrong owners, and malformed envelopes', async () => {
-      await upsertGitHubConnection(userId, githubUser, token, 'repo');
-      const stored = prismaMock.gitHubConnection.upsert.mock.calls.at(-1)![0].create.accessToken;
+    it('resolves the stored token, falls back to GITHUB_PAT, and fails when neither exists', () => {
+      expect(resolveGitHubToken('stored-token')).toBe('stored-token');
 
-      expect(() => decryptToken(stored, `${userId}-different`))
-        .toThrow('Unable to access GitHub connection securely');
-      expect(() => decryptToken('not-a-v2-envelope', userId))
-        .toThrow('Unable to access GitHub connection securely');
-      const userEnvelope = prismaMock.user.update.mock.calls.at(-1)![0].data.accessToken;
-      expect(() => decryptToken(userEnvelope, userId))
-        .toThrow('Unable to access GitHub connection securely');
-
-      const encryptionConfig = configMock.TOKEN_ENCRYPTION;
       try {
-        configMock.TOKEN_ENCRYPTION = undefined as unknown as typeof encryptionConfig;
-        expect(() => decryptToken(stored, userId))
-          .toThrow('GitHub token encryption is not configured');
+        configMock.GITHUB_PAT = 'env-pat';
+        expect(resolveGitHubToken(null)).toBe('env-pat');
+        configMock.GITHUB_PAT = undefined;
+        expect(() => resolveGitHubToken('')).toThrow('No GitHub token available');
       } finally {
-        configMock.TOKEN_ENCRYPTION = encryptionConfig;
+        configMock.GITHUB_PAT = undefined;
       }
     });
 

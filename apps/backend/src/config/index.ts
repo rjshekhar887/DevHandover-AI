@@ -4,8 +4,6 @@
  */
 
 import { z } from 'zod';
-import { parseTokenEncryptionConfig } from '../services/tokenEncryption';
-import type { TokenEncryptionConfig } from '../services/tokenEncryption';
 
 // Environment schema with validation
 const envSchema = z.object({
@@ -29,8 +27,10 @@ const envSchema = z.object({
   GITHUB_CLIENT_ID: z.string().optional(),
   GITHUB_CLIENT_SECRET: z.string().optional(),
   GITHUB_CALLBACK_URL: z.string().url().optional(),
-  GITHUB_TOKEN_ENCRYPTION_ACTIVE_KEY_ID: z.string().optional(),
-  GITHUB_TOKEN_ENCRYPTION_KEYS: z.string().optional(),
+  // Single Personal Access Token used for demo/mock ingestion (hackathon MVP).
+  // When set, it is used as the GitHub credential for ingestion and as a
+  // fallback when a user has no stored OAuth connection token.
+  GITHUB_PAT: z.string().optional(),
 
   // LLM Provider
   LLM_PROVIDER: z.enum(['openai', 'nim', 'custom']).default('openai'),
@@ -54,28 +54,7 @@ if (!parsedEnv.success) {
   process.exit(1);
 }
 
-const {
-  GITHUB_TOKEN_ENCRYPTION_ACTIVE_KEY_ID,
-  GITHUB_TOKEN_ENCRYPTION_KEYS,
-  ...parsedConfig
-} = parsedEnv.data;
-
-let tokenEncryptionConfig: TokenEncryptionConfig | undefined;
-try {
-  tokenEncryptionConfig = parseTokenEncryptionConfig({
-    nodeEnv: parsedConfig.NODE_ENV,
-    activeKeyId: GITHUB_TOKEN_ENCRYPTION_ACTIVE_KEY_ID,
-    keysJson: GITHUB_TOKEN_ENCRYPTION_KEYS,
-  });
-} catch {
-  console.error('Invalid GitHub token encryption configuration. Check the key IDs and 32-byte Base64 key values.');
-  process.exit(1);
-}
-
-export const config = {
-  ...parsedConfig,
-  TOKEN_ENCRYPTION: tokenEncryptionConfig,
-};
+export const config = parsedEnv.data;
 
 export type Config = typeof config;
 

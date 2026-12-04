@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { githubServiceMock, prismaMock } = vi.hoisted(() => ({
   githubServiceMock: {
     getGitHubConnection: vi.fn(),
-    decryptToken: vi.fn(),
+    resolveGitHubToken: vi.fn(),
     fetchUserRepositories: vi.fn(),
     fetchRepository: vi.fn(),
     fetchFileContent: vi.fn(),
@@ -52,8 +52,8 @@ import {
 } from './githubController';
 
 const USER_ID = 'platform-user-42';
-const CIPHERTEXT = 'gh-token:v2:test-key:synthetic-envelope';
-const DECRYPTED_TOKEN = 'synthetic-controller-test-token';
+const STORED_TOKEN = 'synthetic-stored-token';
+const RESOLVED_TOKEN = 'synthetic-controller-test-token';
 
 type ControllerHandler = (
   req: Request,
@@ -92,9 +92,9 @@ describe('GitHub token read controllers', () => {
     vi.clearAllMocks();
     githubServiceMock.getGitHubConnection.mockResolvedValue({
       id: 'connection-1',
-      accessToken: CIPHERTEXT,
+      accessToken: STORED_TOKEN,
     });
-    githubServiceMock.decryptToken.mockReturnValue(DECRYPTED_TOKEN);
+    githubServiceMock.resolveGitHubToken.mockReturnValue(RESOLVED_TOKEN);
     githubServiceMock.fetchUserRepositories.mockResolvedValue({
       repositories: [],
       hasNextPage: false,
@@ -148,57 +148,57 @@ describe('GitHub token read controllers', () => {
     });
   });
 
-  it('decrypts repository-listing tokens for the authenticated user without returning them', async () => {
+  it('resolves repository-listing tokens for the authenticated user without returning them', async () => {
     const response = await invoke(listRepositories);
 
-    expect(githubServiceMock.decryptToken).toHaveBeenCalledWith(CIPHERTEXT, USER_ID);
+    expect(githubServiceMock.resolveGitHubToken).toHaveBeenCalledWith(STORED_TOKEN);
     expect(githubServiceMock.fetchUserRepositories).toHaveBeenCalledWith(
-      DECRYPTED_TOKEN,
+      RESOLVED_TOKEN,
       expect.any(Object)
     );
-    expect(JSON.stringify(response)).not.toContain(DECRYPTED_TOKEN);
-    expect(JSON.stringify(response)).not.toContain(CIPHERTEXT);
+    expect(JSON.stringify(response)).not.toContain(RESOLVED_TOKEN);
+    expect(JSON.stringify(response)).not.toContain(STORED_TOKEN);
   });
 
-  it('decrypts repository-detail tokens for the authenticated user without returning them', async () => {
+  it('resolves repository-detail tokens for the authenticated user without returning them', async () => {
     const response = await invoke(getRepository, { owner: 'owner', repo: 'repo' });
 
-    expect(githubServiceMock.decryptToken).toHaveBeenCalledWith(CIPHERTEXT, USER_ID);
+    expect(githubServiceMock.resolveGitHubToken).toHaveBeenCalledWith(STORED_TOKEN);
     expect(githubServiceMock.fetchRepository).toHaveBeenCalledWith(
-      DECRYPTED_TOKEN,
+      RESOLVED_TOKEN,
       'owner',
       'repo'
     );
-    expect(JSON.stringify(response)).not.toContain(DECRYPTED_TOKEN);
-    expect(JSON.stringify(response)).not.toContain(CIPHERTEXT);
+    expect(JSON.stringify(response)).not.toContain(RESOLVED_TOKEN);
+    expect(JSON.stringify(response)).not.toContain(STORED_TOKEN);
   });
 
-  it('decrypts file-access tokens for the authenticated user without returning them', async () => {
+  it('resolves file-access tokens for the authenticated user without returning them', async () => {
     const response = await invoke(getFileContent, {
       owner: 'owner',
       repo: 'repo',
       path: 'src/index.ts',
     });
 
-    expect(githubServiceMock.decryptToken).toHaveBeenCalledWith(CIPHERTEXT, USER_ID);
+    expect(githubServiceMock.resolveGitHubToken).toHaveBeenCalledWith(STORED_TOKEN);
     expect(githubServiceMock.fetchFileContent).toHaveBeenCalledWith(
-      DECRYPTED_TOKEN,
+      RESOLVED_TOKEN,
       'owner',
       'repo',
       'src/index.ts',
       'main'
     );
-    expect(JSON.stringify(response)).not.toContain(DECRYPTED_TOKEN);
-    expect(JSON.stringify(response)).not.toContain(CIPHERTEXT);
+    expect(JSON.stringify(response)).not.toContain(RESOLVED_TOKEN);
+    expect(JSON.stringify(response)).not.toContain(STORED_TOKEN);
   });
 
-  it('does not make GitHub requests when strict decryption fails', async () => {
-    githubServiceMock.decryptToken.mockImplementation(() => {
-      throw new Error('Unable to access GitHub connection securely');
+  it('does not make GitHub requests when no token can be resolved', async () => {
+    githubServiceMock.resolveGitHubToken.mockImplementation(() => {
+      throw new Error('No GitHub token available');
     });
 
     await expect(invoke(getRepository, { owner: 'owner', repo: 'repo' }))
-      .rejects.toThrow('Unable to access GitHub connection securely');
+      .rejects.toThrow('No GitHub token available');
 
     expect(githubServiceMock.fetchRepository).not.toHaveBeenCalled();
   });

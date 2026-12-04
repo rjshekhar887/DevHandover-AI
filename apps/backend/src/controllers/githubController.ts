@@ -21,7 +21,7 @@ import {
   upsertGitHubConnection,
   getGitHubConnection,
   deleteGitHubConnection,
-  decryptToken,
+  resolveGitHubToken,
   fetchUserRepositories,
   fetchRepository,
   fetchRepositoryTree,
@@ -260,7 +260,7 @@ export const listRepositories = asyncHandler(async (req: Request, res: Response)
     throw new UnauthorizedError('GitHub account not connected');
   }
 
-  const accessToken = decryptToken(connection.accessToken, userId);
+  const accessToken = resolveGitHubToken(connection.accessToken);
   const { page, perPage, sort, direction, type } = req.query as {
     page?: string;
     perPage?: string;
@@ -365,7 +365,7 @@ export const getRepository = asyncHandler(async (req: Request, res: Response): P
   }
 
   const { owner, repo } = req.params;
-  const accessToken = decryptToken(connection.accessToken, userId);
+  const accessToken = resolveGitHubToken(connection.accessToken);
 
   const githubRepo = await fetchRepository(accessToken, owner, repo);
 
@@ -454,7 +454,7 @@ export const getFileContent = asyncHandler(async (req: Request, res: Response): 
 
   const { owner, repo, path } = req.params;
   const { branch = 'main' } = req.query as { branch?: string };
-  const accessToken = decryptToken(connection.accessToken, userId);
+  const accessToken = resolveGitHubToken(connection.accessToken);
 
   const fileContent = await fetchFileContent(accessToken, owner, repo, path, branch);
 
@@ -493,7 +493,7 @@ export const startIngestion = asyncHandler(async (req: Request, res: Response): 
 
   const { owner, repo } = req.params;
   const { branch, projectId } = req.body;
-  const accessToken = decryptToken(connection.accessToken, userId);
+  const accessToken = resolveGitHubToken(connection.accessToken);
 
   if (projectId) {
     await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER']);
