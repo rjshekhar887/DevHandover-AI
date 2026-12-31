@@ -21,7 +21,75 @@ describePg('PostgreSQL integration: tenant isolation, constraints, OAuth state &
     await prisma?.$disconnect();
   });
 
-  it('allows independent projects to persist and isolate the exact same public GitHub repo', async () => {
+  it('allows the same user and GitHub connection to persist the same repo in two different projects', { timeout: 15_000 }, async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const sharedGithubId = `same-user-${suffix}`;
+    const sharedFullName = `acme/shared-${suffix}`;
+    const now = new Date();
+
+    const user = await prisma.user.create({
+      data: { email: `pg-same-${suffix}@example.test`, name: 'Same User' },
+    });
+    const conn = await prisma.gitHubConnection.create({
+      data: {
+        userId: user.id,
+        githubId: `conn-${suffix}`,
+        login: `same-${suffix}`,
+        accessToken: encryptOAuthToken(`gho_same_${suffix}`),
+      },
+    });
+    const project1 = await prisma.project.create({
+      data: { name: `Project 1 ${suffix}`, ownerId: user.id },
+    });
+    const project2 = await prisma.project.create({
+      data: { name: `Project 2 ${suffix}`, ownerId: user.id },
+    });
+
+    const [repo1, repo2] = await Promise.all([
+      prisma.repository.create({
+        data: {
+          githubId: sharedGithubId,
+          name: `shared-${suffix}`,
+          fullName: sharedFullName,
+          url: `https://github.com/${sharedFullName}`,
+          cloneUrl: `https://github.com/${sharedFullName}.git`,
+          githubCreatedAt: now,
+          githubUpdatedAt: now,
+          projectId: project1.id,
+          githubConnectionId: conn.id,
+        },
+      }),
+      prisma.repository.create({
+        data: {
+          githubId: sharedGithubId,
+          name: `shared-${suffix}`,
+          fullName: sharedFullName,
+          url: `https://github.com/${sharedFullName}`,
+          cloneUrl: `https://github.com/${sharedFullName}.git`,
+          githubCreatedAt: now,
+          githubUpdatedAt: now,
+          projectId: project2.id,
+          githubConnectionId: conn.id,
+        },
+      }),
+    ]);
+
+    expect(repo1.id).not.toBe(repo2.id);
+    expect(repo1.githubConnectionId).toBe(conn.id);
+    expect(repo2.githubConnectionId).toBe(conn.id);
+
+    await prisma.repositoryFile.create({
+      data: { repositoryId: repo1.id, path: 'p1.txt', name: 'p1.txt', content: 'project 1' },
+    });
+    await prisma.repositoryFile.create({
+      data: { repositoryId: repo2.id, path: 'p2.txt', name: 'p2.txt', content: 'project 2' },
+    });
+
+    expect((await prisma.repositoryFile.findMany({ where: { repositoryId: repo1.id } })).map((f) => f.path)).toEqual(['p1.txt']);
+    expect((await prisma.repositoryFile.findMany({ where: { repositoryId: repo2.id } })).map((f) => f.path)).toEqual(['p2.txt']);
+  });
+
+  it('allows independent users/projects to persist and isolate the exact same public GitHub repo', async () => {
     const suffix = randomUUID().slice(0, 8);
     const sharedGithubId = `pub-${suffix}`;
     const sharedFullName = `open-org/shared-${suffix}`;
@@ -69,18 +137,6 @@ describePg('PostgreSQL integration: tenant isolation, constraints, OAuth state &
 
     expect(repoA.id).not.toBe(repoB.id);
 
-    await prisma.repositoryFile.create({
-      data: { repositoryId: repoA.id, path: 'secret-a.txt', name: 'secret-a.txt', content: 'A-only' },
-    });
-    await prisma.repositoryFile.create({
-      data: { repositoryId: repoB.id, path: 'secret-b.txt', name: 'secret-b.txt', content: 'B-only' },
-    });
-
-    const filesA = await prisma.repositoryFile.findMany({ where: { repositoryId: repoA.id } });
-    const filesB = await prisma.repositoryFile.findMany({ where: { repositoryId: repoB.id } });
-    expect(filesA.map((f) => f.path)).toEqual(['secret-a.txt']);
-    expect(filesB.map((f) => f.path)).toEqual(['secret-b.txt']);
-
     // Same (projectId, githubId) must still be rejected by PostgreSQL UNIQUE constraint.
     await expect(
       prisma.repository.create({
@@ -96,6 +152,123 @@ describePg('PostgreSQL integration: tenant isolation, constraints, OAuth state &
         },
       })
     ).rejects.toMatchObject({ code: 'P2002' });
+  });
+
+  it('enforces partial unique index for unlinked connection repos and rejects ownerless rows via CHECK', async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const now = new Date();
+    const user = await prisma.user.create({
+      data: { email: `pg-chk-${suffix}@example.test`, name: 'Check User' },
+    });
+    const conn = await prisma.gitHubConnection.create({
+      data: {
+        userId: user.id,
+        githubId: `chk-conn-${suffix}`,
+        login: `chk-${suffix}`,
+        accessToken: encryptOAuthToken(`gho_chk_${suffix}`),
+      },
+    });
+
+    // First unlinked row succeeds.
+    await prisma.repository.create({
+      data: {
+        githubId: `unlinked-${suffix}`,
+        name: `unlinked-${suffix}`,
+        fullName: `acme/unlinked-${suffix}`,
+        url: `https://github.com/acme/unlinked-${suffix}`,
+        cloneUrl: `https://github.com/acme/unlinked-${suffix}.git`,
+        githubCreatedAt: now,
+        githubUpdatedAt: now,
+        projectId: null,
+        githubConnectionId: conn.id,
+      },
+    });
+
+    // Duplicate unlinked row on the same connection is rejected by partial unique index.
+    await expect(
+      prisma.repository.create({
+        data: {
+          githubId: `unlinked-${suffix}`,
+          name: `unlinked-${suffix}`,
+          fullName: `acme/unlinked-other-${suffix}`,
+          url: `https://github.com/acme/unlinked-${suffix}`,
+          cloneUrl: `https://github.com/acme/unlinked-${suffix}.git`,
+          githubCreatedAt: now,
+          githubUpdatedAt: now,
+          projectId: null,
+          githubConnectionId: conn.id,
+        },
+      })
+    ).rejects.toMatchObject({ code: 'P2002' });
+
+    // Ownerless row (both projectId and githubConnectionId NULL) is rejected by CHECK constraint.
+    await expect(
+      prisma.repository.create({
+        data: {
+          githubId: `orphan-${suffix}`,
+          name: `orphan-${suffix}`,
+          fullName: `acme/orphan-${suffix}`,
+          url: `https://github.com/acme/orphan-${suffix}`,
+          cloneUrl: `https://github.com/acme/orphan-${suffix}.git`,
+          githubCreatedAt: now,
+          githubUpdatedAt: now,
+          projectId: null,
+          githubConnectionId: null,
+        },
+      })
+    ).rejects.toThrow(/repositories_owner_required_check|check constraint/i);
+  });
+
+  it('handles concurrent repository upserts atomically within the same project', async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const now = new Date();
+    const user = await prisma.user.create({
+      data: { email: `pg-race-${suffix}@example.test`, name: 'Race User' },
+    });
+    const project = await prisma.project.create({
+      data: { name: `Race Project ${suffix}`, ownerId: user.id },
+    });
+
+    const githubId = `race-${suffix}`;
+    const fullName = `acme/race-${suffix}`;
+    const results = await Promise.allSettled([
+      prisma.repository.upsert({
+        where: { projectId_githubId: { projectId: project.id, githubId } },
+        update: { githubUpdatedAt: now },
+        create: {
+          githubId,
+          name: `race-${suffix}`,
+          fullName,
+          url: `https://github.com/${fullName}`,
+          cloneUrl: `https://github.com/${fullName}.git`,
+          githubCreatedAt: now,
+          githubUpdatedAt: now,
+          projectId: project.id,
+        },
+      }),
+      prisma.repository.upsert({
+        where: { projectId_githubId: { projectId: project.id, githubId } },
+        update: { githubUpdatedAt: now },
+        create: {
+          githubId,
+          name: `race-${suffix}`,
+          fullName,
+          url: `https://github.com/${fullName}`,
+          cloneUrl: `https://github.com/${fullName}.git`,
+          githubCreatedAt: now,
+          githubUpdatedAt: now,
+          projectId: project.id,
+        },
+      }),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    expect(fulfilled.length).toBeGreaterThanOrEqual(1);
+
+    const rows = await prisma.repository.findMany({
+      where: { projectId: project.id, githubId },
+    });
+    expect(rows).toHaveLength(1);
   });
 
   it('enforces single-use atomic consumption and expiry for persisted OAuth states', async () => {

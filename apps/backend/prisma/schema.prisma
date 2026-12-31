@@ -161,11 +161,13 @@ model Repository {
   files             RepositoryFile[]
   ingestions        RepositoryIngestion[]
 
-  // Tenant/project-scoped uniqueness so independent users can persist the same public repo.
+  // Project-scoped uniqueness allows the same user/connection and different users
+  // to each persist the same GitHub repository in separate projects.
+  // Partial unique indexes for unlinked (projectId IS NULL) rows and the
+  // non-null ownership CHECK constraint are defined in SQL migrations because
+  // Prisma schema syntax cannot express partial indexes or CHECK constraints.
   @@unique([projectId, githubId])
   @@unique([projectId, fullName])
-  @@unique([githubConnectionId, githubId])
-  @@unique([githubConnectionId, fullName])
   @@index([githubId])
   @@index([fullName])
   @@index([projectId])

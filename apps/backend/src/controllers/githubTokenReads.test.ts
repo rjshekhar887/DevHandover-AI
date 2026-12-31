@@ -219,7 +219,7 @@ describe('GitHub token read controllers', () => {
 
     expect(response.data.githubId).toBe('123');
     expect(prismaMock.repository.findFirst).toHaveBeenCalledWith({
-      where: { githubConnectionId: 'connection-1', githubId: '123' },
+      where: { githubConnectionId: 'connection-1', githubId: '123', projectId: null },
       select: { id: true },
     });
     expect(prismaMock.repository.create).toHaveBeenCalledWith(expect.objectContaining({
@@ -260,7 +260,7 @@ describe('GitHub token read controllers', () => {
     await invoke(listRepositories);
 
     expect(prismaMock.repository.findFirst).toHaveBeenCalledWith({
-      where: { githubConnectionId: 'connection-1', githubId: '123' },
+      where: { githubConnectionId: 'connection-1', githubId: '123', projectId: null },
       select: { id: true },
     });
     expect(prismaMock.repository.updateMany).toHaveBeenCalledWith(expect.objectContaining({

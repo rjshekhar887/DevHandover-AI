@@ -221,7 +221,9 @@ describe('GitHub ingestion project authorization', () => {
 
   it('rejects ingestion with 409 on concurrent P2002 conflict within the same connection or project', async () => {
     const { Prisma } = await import('@prisma/client');
-    prismaMock.repository.findFirst.mockReset().mockResolvedValueOnce(null);
+    prismaMock.repository.findFirst.mockReset()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null);
     githubServiceMock.fetchRepository.mockResolvedValueOnce({
       id: 999,
       name: 'project',

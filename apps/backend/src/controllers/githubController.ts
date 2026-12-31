@@ -307,7 +307,7 @@ export const listRepositories = asyncHandler(async (req: Request, res: Response)
   for (const repo of result.repositories) {
     const githubId = repo.id.toString();
     const existing = await prisma.repository.findFirst({
-      where: { githubConnectionId: connection.id, githubId },
+      where: { githubConnectionId: connection.id, githubId, projectId: null },
       select: { id: true },
     });
 
@@ -421,7 +421,7 @@ export const getRepository = asyncHandler(async (req: Request, res: Response): P
   };
 
   const existing = await prisma.repository.findFirst({
-    where: { githubConnectionId: connection.id, githubId },
+    where: { githubConnectionId: connection.id, githubId, projectId: null },
     select: { id: true },
   });
 
@@ -524,13 +524,25 @@ export const startIngestion = asyncHandler(async (req: Request, res: Response): 
     await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER']);
   }
 
-  // Find or create repository record
-  let repository = await prisma.repository.findFirst({
-    where: { fullName: `${owner}/${repo}`, githubConnectionId: connection.id },
-  });
+  // Find repository scoped to the target project (when given) or the caller's unlinked connection.
+  // This lets the same user/connection ingest the same GitHub repository into multiple projects
+  // without reassigning or overwriting another project's record.
+  let repository = projectId
+    ? await prisma.repository.findFirst({
+        where: { fullName: `${owner}/${repo}`, projectId },
+      })
+    : await prisma.repository.findFirst({
+        where: { fullName: `${owner}/${repo}`, githubConnectionId: connection.id, projectId: null },
+      });
+
+  if (!repository && projectId) {
+    repository = await prisma.repository.findFirst({
+      where: { fullName: `${owner}/${repo}`, githubConnectionId: connection.id, projectId: null },
+    });
+  }
 
   if (!repository) {
-    // Fetch from GitHub and create scoped to this user's connection (and optional project).
+    // Fetch from GitHub and create scoped to this user's connection (and target project if given).
     const githubRepo = await fetchRepository(accessToken, owner, repo);
     try {
       repository = await prisma.repository.create({
@@ -552,6 +564,7 @@ export const startIngestion = asyncHandler(async (req: Request, res: Response): 
           pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
           githubCreatedAt: new Date(githubRepo.created_at),
           githubUpdatedAt: new Date(githubRepo.updated_at),
+          projectId: projectId ?? null,
           githubConnectionId: connection.id,
         },
       });
