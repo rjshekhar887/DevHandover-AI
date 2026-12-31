@@ -43,6 +43,6 @@
     "@types/morgan": "^1.9.9",
     "@types/node": "^22.1.0",
     "typescript": "^5.5.4",
-    "vitest": "^2.0.5"
+    "vitest": "^5.1.2"
   }
 }
