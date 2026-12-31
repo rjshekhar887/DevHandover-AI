@@ -3,23 +3,46 @@ import { createServer, Server } from 'node:http';
 import jwt from 'jsonwebtoken';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { githubServiceMock } = vi.hoisted(() => ({
-  githubServiceMock: {
-    generateOAuthState: vi.fn(),
-    buildOAuthUrl: vi.fn(),
-    exchangeCodeForToken: vi.fn(),
-    fetchGitHubUser: vi.fn(),
-    fetchGitHubEmails: vi.fn(),
-    upsertGitHubConnection: vi.fn(),
-    getGitHubConnection: vi.fn(),
-    deleteGitHubConnection: vi.fn(),
-    resolveGitHubToken: vi.fn(),
-    fetchUserRepositories: vi.fn(),
-    fetchRepository: vi.fn(),
-    fetchRepositoryTree: vi.fn(),
-    fetchFileContent: vi.fn(),
-  },
-}));
+const { githubServiceMock, oauthStates, prismaMock } = vi.hoisted(() => {
+  const oauthStates = new Map<string, {
+    id: string;
+    stateHash: string;
+    userId: string;
+    browserBinding: string;
+    redirectUri: string | null;
+    expiresAt: Date;
+    consumedAt: Date | null;
+  }>();
+  const prismaMock = {
+    oAuthState: {
+      create: vi.fn(),
+      findUnique: vi.fn(),
+      updateMany: vi.fn(),
+      deleteMany: vi.fn(),
+    },
+    $transaction: vi.fn(),
+  };
+  return {
+    oauthStates,
+    prismaMock,
+    githubServiceMock: {
+      generateOAuthState: vi.fn(),
+      buildOAuthUrl: vi.fn(),
+      exchangeCodeForToken: vi.fn(),
+      fetchGitHubUser: vi.fn(),
+      fetchGitHubEmails: vi.fn(),
+      findOrCreateUserByGitHubIdentity: vi.fn(),
+      upsertGitHubConnection: vi.fn(),
+      getGitHubConnection: vi.fn(),
+      deleteGitHubConnection: vi.fn(),
+      resolveGitHubToken: vi.fn(),
+      fetchUserRepositories: vi.fn(),
+      fetchRepository: vi.fn(),
+      fetchRepositoryTree: vi.fn(),
+      fetchFileContent: vi.fn(),
+    },
+  };
+});
 
 const JWT_SECRET = 'github-oauth-binding-test-secret';
 const USER_ID = `c${'u'.repeat(23)}1`;
@@ -32,12 +55,13 @@ vi.mock('../config', () => ({
     GITHUB_CLIENT_SECRET: 'test-client-secret',
     CORS_ORIGIN: 'http://localhost:5173',
     API_PREFIX: '/api/v1',
+    RATE_LIMIT_ENABLED: false,
   },
   isProduction: false,
   isDevelopment: false,
   isTest: true,
 }));
-vi.mock('../prisma/client', () => ({ prisma: {} }));
+vi.mock('../prisma/client', () => ({ prisma: prismaMock }));
 vi.mock('../utils/logger', () => ({
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
 }));
@@ -107,6 +131,44 @@ describe('GitHub OAuth browser binding', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    oauthStates.clear();
+    prismaMock.$transaction.mockImplementation(
+      async (callback: (tx: typeof prismaMock) => Promise<unknown>) => callback(prismaMock)
+    );
+    prismaMock.oAuthState.create.mockImplementation(async ({ data }: {
+      data: {
+        stateHash: string;
+        userId: string;
+        browserBinding: string;
+        redirectUri: string | null;
+        expiresAt: Date;
+      };
+    }) => {
+      const record = {
+        id: `state-${oauthStates.size + 1}`,
+        intent: 'LINK',
+        ...data,
+        consumedAt: null,
+      };
+      oauthStates.set(data.stateHash, record);
+      return record;
+    });
+    prismaMock.oAuthState.findUnique.mockImplementation(async ({ where }: { where: { stateHash: string } }) =>
+      oauthStates.get(where.stateHash) ?? null
+    );
+    prismaMock.oAuthState.updateMany.mockImplementation(async ({ where, data }: {
+      where: { id: string; consumedAt: null; expiresAt: { gt: Date } };
+      data: { consumedAt: Date };
+    }) => {
+      for (const record of oauthStates.values()) {
+        if (record.id === where.id && record.consumedAt === null && record.expiresAt > where.expiresAt.gt) {
+          record.consumedAt = data.consumedAt;
+          return { count: 1 };
+        }
+      }
+      return { count: 0 };
+    });
+    prismaMock.oAuthState.deleteMany.mockResolvedValue({ count: 0 });
     let generated = 0;
     githubServiceMock.generateOAuthState.mockImplementation(() =>
       `${'a'.repeat(42)}${++generated}`

@@ -1,26 +1,42 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, ArrowRight, CheckCircle2, Loader2, Sparkles, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, X } from 'lucide-react';
 import {
+  ApiError,
   createProject,
   demoLogin,
+  getAuthConfig,
+  getCurrentUser,
+  getGitHubLoginUrl,
   getHandoverSummary,
   listProjects,
+  logout,
+  reviewHandoverDocument,
   startHandover,
+  submitDocumentForReview,
   submitInterviewAnswer,
+  type AuthConfig,
 } from './lib/api';
 import type {
   HandoverDocument,
   Interview,
   KnowledgeGap,
   Project,
-  Session,
+  SessionUser,
   TranscriptEntry,
 } from './types/handover';
 import { TopControlBar } from './components/TopControlBar';
 import { InterviewPanel } from './components/InterviewPanel';
 import { PlaybookPanel } from './components/PlaybookPanel';
+import { AuthGate } from './components/AuthGate';
 
-const SESSION_KEY = 'devhandover-demo-session';
+const TOKEN_KEY = 'devhandover-session-token';
+
+const OAUTH_ERROR_MESSAGES: Record<string, string> = {
+  access_denied: 'GitHub sign-in was cancelled.',
+  email_in_use: 'An account with this email already exists. Sign in to that account first and link GitHub instead.',
+  github_already_linked: 'That GitHub account is already linked to another user.',
+  callback_failed: 'GitHub sign-in could not be completed. Please try again.',
+};
 
 function extractOwnerRepo(input: string): { owner: string; repo: string } | null {
   const trimmed = input.trim().replace(/\.git$/, '');
@@ -33,10 +49,12 @@ function extractOwnerRepo(input: string): { owner: string; repo: string } | null
 }
 
 export function App() {
-  const [session, setSession] = useState<Session | null>(() => {
+  const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
+  const [checkingSession, setCheckingSession] = useState(true);
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [token, setToken] = useState<string | null>(() => {
     try {
-      const raw = sessionStorage.getItem(SESSION_KEY);
-      return raw ? (JSON.parse(raw) as Session) : null;
+      return sessionStorage.getItem(TOKEN_KEY);
     } catch {
       return null;
     }
@@ -51,8 +69,12 @@ export function App() {
   const [interview, setInterview] = useState<Interview | null>(null);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [handoverDocument, setHandoverDocument] = useState<HandoverDocument | null>(null);
+  const [currentUserRole, setCurrentUserRole] = useState<'OWNER' | 'MEMBER' | 'VIEWER' | undefined>(undefined);
   const [markdownPreview, setMarkdownPreview] = useState<string>('');
   const [activeQuestionId, setActiveQuestionId] = useState<string | null>(null);
+  const [isReviewSubmitting, setIsReviewSubmitting] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewSuccess, setReviewSuccess] = useState<string | null>(null);
 
   const [isRunningPipeline, setIsRunningPipeline] = useState(false);
   const [pipelineMode, setPipelineMode] = useState<'ANALYZE' | 'DEMO' | null>(null);
@@ -65,67 +87,14 @@ export function App() {
     [projects, selectedProjectId]
   );
 
-  const loadSummary = useCallback(
-    async (token: string, projectId: string) => {
-      try {
-        setError(null);
-        const summary = await getHandoverSummary(token, projectId);
-        setKnowledgeGaps(summary.knowledgeGaps);
-        setInterview(summary.interview);
-        setTranscript(summary.transcript);
-        setHandoverDocument(summary.handoverDocument);
-        setMarkdownPreview(summary.markdownPreview);
-        const firstUnanswered = summary.interview?.questions.find((q) => !q.isAnswered) ?? null;
-        setActiveQuestionId(firstUnanswered?.id ?? null);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to load handover summary.');
-      }
-    },
-    []
-  );
-
-  const loadProjectsAndSummary = useCallback(
-    async (token: string) => {
-      try {
-        setError(null);
-        const list = await listProjects(token);
-        setProjects(list);
-        if (list.length > 0) {
-          const initial = list[0];
-          setSelectedProjectId(initial.id);
-          const parsed = initial.repositoryUrl ? extractOwnerRepo(initial.repositoryUrl) : null;
-          setRepoInput(parsed ? `${parsed.owner}/${parsed.repo}` : '');
-          await loadSummary(token, initial.id);
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to load projects.');
-      }
-    },
-    [loadSummary]
-  );
-
-  useEffect(() => {
-    if (!session?.token) return;
-    void loadProjectsAndSummary(session.token);
-  }, [session?.token, loadProjectsAndSummary]);
-
-  const handleDemoLogin = async () => {
+  const clearLocalSession = useCallback((message?: string) => {
     try {
-      setAuthLoading(true);
-      setError(null);
-      const next = await demoLogin();
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify(next));
-      setSession(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Demo login failed.');
-    } finally {
-      setAuthLoading(false);
+      sessionStorage.removeItem(TOKEN_KEY);
+    } catch {
+      // Ignore storage access errors
     }
-  };
-
-  const handleSignOut = () => {
-    sessionStorage.removeItem(SESSION_KEY);
-    setSession(null);
+    setToken(null);
+    setUser(null);
     setProjects([]);
     setSelectedProjectId('');
     setKnowledgeGaps([]);
@@ -134,7 +103,143 @@ export function App() {
     setHandoverDocument(null);
     setMarkdownPreview('');
     setNotice(null);
+    if (message) {
+      setError(message);
+    }
+  }, []);
+
+  const handleApiError = useCallback(
+    (err: unknown, fallback: string) => {
+      if (err instanceof ApiError && err.status === 401) {
+        clearLocalSession('Your session has expired. Please sign in again.');
+        return;
+      }
+      setError(err instanceof Error ? err.message : fallback);
+    },
+    [clearLocalSession]
+  );
+
+  const loadSummary = useCallback(
+    async (authToken: string | null, projectId: string) => {
+      try {
+        setError(null);
+        const summary = await getHandoverSummary(authToken, projectId);
+        setCurrentUserRole(summary.currentUserRole);
+        setKnowledgeGaps(summary.knowledgeGaps);
+        setInterview(summary.interview);
+        setTranscript(summary.transcript);
+        setHandoverDocument(summary.handoverDocument);
+        setMarkdownPreview(summary.markdownPreview);
+        setReviewError(null);
+        setReviewSuccess(null);
+        const firstUnanswered = summary.interview?.questions.find((q) => !q.isAnswered) ?? null;
+        setActiveQuestionId(firstUnanswered?.id ?? null);
+      } catch (err) {
+        handleApiError(err, 'Unable to load handover summary.');
+      }
+    },
+    [handleApiError]
+  );
+
+  const loadProjectsAndSummary = useCallback(
+    async (authToken: string | null) => {
+      try {
+        setError(null);
+        const list = await listProjects(authToken);
+        setProjects(list);
+        if (list.length > 0) {
+          const initial = list[0];
+          setSelectedProjectId(initial.id);
+          const parsed = initial.repositoryUrl ? extractOwnerRepo(initial.repositoryUrl) : null;
+          setRepoInput(parsed ? `${parsed.owner}/${parsed.repo}` : '');
+          await loadSummary(authToken, initial.id);
+        }
+      } catch (err) {
+        handleApiError(err, 'Unable to load projects.');
+      }
+    },
+    [handleApiError, loadSummary]
+  );
+
+  // Bootstrap auth config, OAuth error feedback, and existing session (cookie or bearer token).
+  useEffect(() => {
+    let active = true;
+
+    const params = new URLSearchParams(window.location.search);
+    const oauthError = params.get('error');
+    if (oauthError) {
+      setError(OAUTH_ERROR_MESSAGES[oauthError] || 'GitHub sign-in failed. Please try again.');
+      params.delete('error');
+      params.delete('error_description');
+      const cleaned = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${cleaned ? `?${cleaned}` : ''}`);
+    }
+
+    const bootstrap = async () => {
+      try {
+        const cfg = await getAuthConfig().catch(() => ({
+          demoMode: false,
+          githubOAuthEnabled: true,
+        }));
+        if (!active) return;
+        setAuthConfig(cfg);
+
+        const me = await getCurrentUser(token);
+        if (!active) return;
+        setUser(me.user);
+        await loadProjectsAndSummary(token);
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 401 && token) {
+          clearLocalSession('Your session has expired. Please sign in again.');
+        } else {
+          setUser(null);
+        }
+      } finally {
+        if (active) setCheckingSession(false);
+      }
+    };
+
+    void bootstrap();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleGitHubSignIn = () => {
     setError(null);
+    window.location.assign(getGitHubLoginUrl('/'));
+  };
+
+  const handleDemoLogin = async () => {
+    try {
+      setAuthLoading(true);
+      setError(null);
+      const next = await demoLogin();
+      try {
+        sessionStorage.setItem(TOKEN_KEY, next.token);
+      } catch {
+        // Ignore storage errors; cookie session is still active
+      }
+      setToken(next.token);
+      setUser(next.user);
+      await loadProjectsAndSummary(next.token);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Demo login failed.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await logout(token);
+    } catch {
+      // Proceed with local sign-out even if server logout call fails
+    }
+    setError(null);
+    clearLocalSession();
   };
 
   const handleSelectProject = (projectId: string) => {
@@ -142,17 +247,17 @@ export function App() {
     const proj = projects.find((p) => p.id === projectId);
     const parsed = proj?.repositoryUrl ? extractOwnerRepo(proj.repositoryUrl) : null;
     setRepoInput(parsed ? `${parsed.owner}/${parsed.repo}` : '');
-    if (session?.token && projectId) {
-      void loadSummary(session.token, projectId);
+    if (user && projectId) {
+      void loadSummary(token, projectId);
     }
   };
 
   const handleCreateProject = async (name: string) => {
-    if (!session?.token) return;
+    if (!user) return;
     try {
       setError(null);
       const parsed = extractOwnerRepo(repoInput);
-      const created = await createProject(session.token, {
+      const created = await createProject(token, {
         name,
         repositoryUrl: parsed ? `https://github.com/${parsed.owner}/${parsed.repo}` : undefined,
       });
@@ -166,12 +271,12 @@ export function App() {
       setActiveQuestionId(null);
       setNotice(`Project "${created.name}" created. Run Instant Demo or Analyze Repo to begin.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create project.');
+      handleApiError(err, 'Unable to create project.');
     }
   };
 
   const runPipeline = async (useMock: boolean) => {
-    if (!session?.token || !selectedProjectId) return;
+    if (!user || !selectedProjectId) return;
 
     let repoOwner: string | undefined;
     let repoName: string | undefined;
@@ -192,7 +297,7 @@ export function App() {
       setError(null);
       setNotice(null);
 
-      const result = await startHandover(session.token, {
+      const result = await startHandover(token, {
         projectId: selectedProjectId,
         repoOwner,
         repoName,
@@ -205,7 +310,7 @@ export function App() {
       const firstUnanswered = result.interview.questions.find((q) => !q.isAnswered) ?? null;
       setActiveQuestionId(firstUnanswered?.id ?? null);
 
-      await loadSummary(session.token, selectedProjectId);
+      await loadSummary(token, selectedProjectId);
 
       setNotice(
         useMock
@@ -213,7 +318,7 @@ export function App() {
           : `Analyzed ${result.context.repository.fullName} (${result.context.fileCount} files) using ${result.gapDetectionMode} mode.`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Handover pipeline failed.');
+      handleApiError(err, 'Handover pipeline failed.');
     } finally {
       setIsRunningPipeline(false);
       setPipelineMode(null);
@@ -221,12 +326,12 @@ export function App() {
   };
 
   const handleSubmitAnswer = async (questionId: string, answerText: string) => {
-    if (!session?.token || !interview) return;
+    if (!user || !interview) return;
     try {
       setIsSubmittingAnswer(true);
       setError(null);
 
-      const result = await submitInterviewAnswer(session.token, interview.id, {
+      const result = await submitInterviewAnswer(token, interview.id, {
         questionId,
         answerText,
         updateHandoverDraft: true,
@@ -244,9 +349,57 @@ export function App() {
       const nextUnanswered = result.interview.questions.find((q) => !q.isAnswered) ?? null;
       setActiveQuestionId(nextUnanswered?.id ?? null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save interview answer.');
+      handleApiError(err, 'Failed to save interview answer.');
     } finally {
       setIsSubmittingAnswer(false);
+    }
+  };
+
+  const handleSubmitForReview = async () => {
+    if (!user || !handoverDocument || isReviewSubmitting) return;
+    try {
+      setIsReviewSubmitting(true);
+      setReviewError(null);
+      setReviewSuccess(null);
+      const res = await submitDocumentForReview(token, handoverDocument.id, handoverDocument.updatedAt);
+      setHandoverDocument(res.handoverDocument);
+      setReviewSuccess('Handover document submitted for manager review.');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearLocalSession('Your session has expired. Please sign in again.');
+        return;
+      }
+      setReviewError(err instanceof Error ? err.message : 'Failed to submit document for review.');
+    } finally {
+      setIsReviewSubmitting(false);
+    }
+  };
+
+  const handleReviewDecision = async (decision: 'APPROVE' | 'REQUEST_CHANGES', feedback?: string) => {
+    if (!user || !handoverDocument || isReviewSubmitting) return;
+    try {
+      setIsReviewSubmitting(true);
+      setReviewError(null);
+      setReviewSuccess(null);
+      const res = await reviewHandoverDocument(token, handoverDocument.id, {
+        decision,
+        feedback,
+        expectedUpdatedAt: handoverDocument.updatedAt,
+      });
+      setHandoverDocument(res.handoverDocument);
+      setReviewSuccess(
+        decision === 'APPROVE'
+          ? 'Handover document approved.'
+          : 'Changes requested; document returned to draft.'
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearLocalSession('Your session has expired. Please sign in again.');
+        return;
+      }
+      setReviewError(err instanceof Error ? err.message : 'Failed to submit review decision.');
+    } finally {
+      setIsReviewSubmitting(false);
     }
   };
 
@@ -268,65 +421,23 @@ export function App() {
     return Math.min(100, score);
   }, [knowledgeGaps.length, totalQuestions, answeredQuestions, handoverDocument?.markdown]);
 
-  // Auth Gate (Demo Sign-in)
-  if (!session) {
+  if (checkingSession || !user) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-slate-950 px-4 py-12">
-        <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 p-8 shadow-2xl shadow-black/50 backdrop-blur">
-          <div className="mb-6 flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 font-mono text-sm font-bold text-white shadow-lg shadow-indigo-500/25">
-              DH
-            </div>
-            <div>
-              <p className="font-mono text-[11px] font-semibold uppercase tracking-widest text-indigo-400">
-                DevHandover AI
-              </p>
-              <h1 className="text-lg font-bold tracking-tight text-slate-50">
-                Knowledge Handover Studio
-              </h1>
-            </div>
-          </div>
-
-          <p className="mb-6 text-sm leading-relaxed text-slate-400">
-            Turn tribal codebase knowledge into a verified successor playbook. Detect undocumented risks, run an AI-led exit interview, and watch your Markdown handover brief write itself live.
-          </p>
-
-          {error && (
-            <div className="mb-4 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              <span>{error}</span>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => void handleDemoLogin()}
-            disabled={authLoading}
-            className="flex w-full items-center justify-between rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-5 py-3.5 text-sm font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:from-indigo-500 hover:to-violet-500 disabled:opacity-60"
-          >
-            <span className="inline-flex items-center gap-2">
-              <Sparkles className="h-4 w-4" />
-              {authLoading ? 'Signing in to demo workspace…' : 'Enter Demo Studio'}
-            </span>
-            {authLoading ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <ArrowRight className="h-4 w-4" />
-            )}
-          </button>
-
-          <p className="mt-4 text-center text-[11px] text-slate-500">
-            Connects to your local Express API via <code className="font-mono text-slate-400">/api/v1/auth/demo-login</code>
-          </p>
-        </div>
-      </main>
+      <AuthGate
+        checkingSession={checkingSession}
+        authConfig={authConfig}
+        error={error}
+        authLoading={authLoading}
+        onGitHubSignIn={handleGitHubSignIn}
+        onDemoLogin={() => void handleDemoLogin()}
+      />
     );
   }
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-950 text-slate-100">
       <TopControlBar
-        user={session.user}
+        user={user}
         projects={projects}
         selectedProjectId={selectedProjectId}
         onSelectProject={handleSelectProject}
@@ -340,7 +451,7 @@ export function App() {
         gapsCount={knowledgeGaps.length}
         interviewProgress={interviewProgress}
         readinessScore={readinessScore}
-        onSignOut={handleSignOut}
+        onSignOut={() => void handleSignOut()}
       />
 
       {/* Toast / Status Banners */}
@@ -400,6 +511,14 @@ export function App() {
             transcript={transcript}
             knowledgeGaps={knowledgeGaps}
             documentStatus={handoverDocument?.status}
+            handoverDocument={handoverDocument}
+            currentUserRole={currentUserRole}
+            isReviewSubmitting={isReviewSubmitting}
+            reviewError={reviewError}
+            reviewSuccess={reviewSuccess}
+            onSubmitForReview={handleSubmitForReview}
+            onApproveDocument={(feedback) => handleReviewDecision('APPROVE', feedback)}
+            onRequestChanges={(feedback) => handleReviewDecision('REQUEST_CHANGES', feedback)}
           />
         </div>
       </main>

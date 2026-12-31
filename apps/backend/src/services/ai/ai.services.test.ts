@@ -13,7 +13,7 @@ const { authzMock, loggerMock } = vi.hoisted(() => ({
 }));
 
 vi.mock('../../config', () => ({
-  config: { LLM_MODEL: 'gpt-4o', LLM_API_KEY: undefined, GITHUB_PAT: undefined },
+  config: { LLM_MODEL: 'gpt-4o', LLM_API_KEY: undefined },
 }));
 vi.mock('../../prisma/client', () => ({
   prisma: {

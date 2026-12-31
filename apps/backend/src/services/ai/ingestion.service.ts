@@ -2,16 +2,16 @@
  * AI Context Ingestion Service
  *
  * Builds the repository "context packet" consumed by the AI state machine.
- * For the hackathon MVP this uses a single GitHub Personal Access Token from
- * `.env` (GITHUB_PAT) to pull a small, high-signal slice of a repository.
- * It can also rebuild context from files already persisted by the main
- * ingestion pipeline, or fall back to a deterministic mock for offline demos.
+ * Uses the authenticated user's own GitHub OAuth token when connected, or
+ * unauthenticated requests for public repositories. It can also rebuild context
+ * from files already persisted by the main ingestion pipeline, or fall back to
+ * a deterministic mock for offline demos.
  */
 
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../prisma/client';
-import { config } from '../../config';
 import { logger } from '../../utils/logger';
-import { BadRequestError, ForbiddenError, NotFoundError } from '../../utils/errors';
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError, UnauthorizedError } from '../../utils/errors';
 import { requireProjectAccess } from '../projectAuthorization';
 import {
   fetchFileContent,
@@ -31,7 +31,7 @@ import {
 // Types
 // ---------------------------------------------------------------------------
 
-export type ContextSource = 'GITHUB_PAT' | 'GITHUB_PUBLIC' | 'DATABASE' | 'MOCK';
+export type ContextSource = 'GITHUB_OAUTH' | 'GITHUB_PAT' | 'GITHUB_PUBLIC' | 'DATABASE' | 'MOCK';
 
 export interface ContextFile {
   path: string;
@@ -136,8 +136,9 @@ export function buildPromptPacket(context: RepositoryContext, budget = DEFAULT_P
 
 /**
  * Pull a high-signal slice of a GitHub repository.
- * Uses the user's stored OAuth token or `.env` GITHUB_PAT when available,
+ * Uses only the authenticated user's stored OAuth token when available,
  * and falls back to unauthenticated GitHub REST API requests for public repos.
+ * Never falls back to a shared server-side GITHUB_PAT.
  */
 export async function ingestGitHubContext(input: IngestGitHubContextInput): Promise<RepositoryContext> {
   const { projectId, userId, owner, repo, maxFiles = DEFAULT_MAX_FILES, persist = true } = input;
@@ -145,7 +146,7 @@ export async function ingestGitHubContext(input: IngestGitHubContextInput): Prom
   await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER']);
 
   const connection = await getGitHubConnection(userId).catch(() => null);
-  const token = connection?.accessToken || config.GITHUB_PAT || undefined;
+  const token = connection?.accessToken || undefined;
 
   const githubRepo = await fetchRepository(token, owner, repo);
   const branch = input.branch || githubRepo.default_branch;
@@ -175,7 +176,7 @@ export async function ingestGitHubContext(input: IngestGitHubContextInput): Prom
 
   const context: RepositoryContext = {
     projectId,
-    source: token ? 'GITHUB_PAT' : 'GITHUB_PUBLIC',
+    source: token ? 'GITHUB_OAUTH' : 'GITHUB_PUBLIC',
     repository: {
       fullName: githubRepo.full_name,
       defaultBranch: branch,
@@ -196,6 +197,7 @@ export async function ingestGitHubContext(input: IngestGitHubContextInput): Prom
       isPrivate: githubRepo.private,
       githubCreatedAt: new Date(githubRepo.created_at),
       githubUpdatedAt: new Date(githubRepo.updated_at),
+      githubConnectionId: connection?.id ?? null,
     });
   }
 
@@ -209,7 +211,10 @@ export async function ingestGitHubContext(input: IngestGitHubContextInput): Prom
   return context;
 }
 
-/** Upsert Repository + RepositoryFile rows so analysis/other services can reuse them. */
+/**
+ * Persist Repository + RepositoryFile rows without allowing reassignment of
+ * repositories already owned by another project or GitHub connection.
+ */
 async function persistContext(
   context: RepositoryContext,
   repoMeta: {
@@ -220,52 +225,69 @@ async function persistContext(
     isPrivate: boolean;
     githubCreatedAt: Date;
     githubUpdatedAt: Date;
+    githubConnectionId: string | null;
   }
 ): Promise<void> {
-  await prisma.$transaction(async (tx) => {
-    const repository = await tx.repository.upsert({
-      where: { githubId: repoMeta.githubId },
-      update: {
-        projectId: context.projectId,
-        defaultBranch: context.repository.defaultBranch,
-        description: context.repository.description,
-        language: context.repository.language,
-        githubUpdatedAt: repoMeta.githubUpdatedAt,
-      },
-      create: {
-        githubId: repoMeta.githubId,
-        name: repoMeta.name,
-        fullName: context.repository.fullName,
-        url: repoMeta.url,
-        cloneUrl: repoMeta.cloneUrl,
-        isPrivate: repoMeta.isPrivate,
-        defaultBranch: context.repository.defaultBranch,
-        description: context.repository.description,
-        language: context.repository.language,
-        githubCreatedAt: repoMeta.githubCreatedAt,
-        githubUpdatedAt: repoMeta.githubUpdatedAt,
-        projectId: context.projectId,
-      },
-    });
-
-    for (const file of context.files) {
-      const data = {
-        name: file.path.split('/').pop() || file.path,
-        extension: file.path.includes('.') ? file.path.split('.').pop() : null,
-        size: Buffer.byteLength(file.content, 'utf-8'),
-        language: file.language,
-        content: file.content,
-        isTest: file.isTest,
-        isConfig: file.isConfig,
-        isDocumentation: file.isDocumentation,
-      };
-      await tx.repositoryFile.upsert({
-        where: { repositoryId_path: { repositoryId: repository.id, path: file.path } },
-        update: data,
-        create: { ...data, repositoryId: repository.id, path: file.path },
+  try {
+    await prisma.$transaction(async (tx) => {
+      // Strictly scoped by (projectId, githubId) so independent users can persist
+      // and analyze the same public repository without sharing or overwriting data.
+      const repository = await tx.repository.upsert({
+        where: {
+          projectId_githubId: {
+            projectId: context.projectId,
+            githubId: repoMeta.githubId,
+          },
+        },
+        update: {
+          defaultBranch: context.repository.defaultBranch,
+          description: context.repository.description,
+          language: context.repository.language,
+          githubUpdatedAt: repoMeta.githubUpdatedAt,
+          ...(repoMeta.githubConnectionId ? { githubConnectionId: repoMeta.githubConnectionId } : {}),
+        },
+        create: {
+          githubId: repoMeta.githubId,
+          name: repoMeta.name,
+          fullName: context.repository.fullName,
+          url: repoMeta.url,
+          cloneUrl: repoMeta.cloneUrl,
+          isPrivate: repoMeta.isPrivate,
+          defaultBranch: context.repository.defaultBranch,
+          description: context.repository.description,
+          language: context.repository.language,
+          githubCreatedAt: repoMeta.githubCreatedAt,
+          githubUpdatedAt: repoMeta.githubUpdatedAt,
+          projectId: context.projectId,
+          githubConnectionId: repoMeta.githubConnectionId,
+        },
+        select: { id: true },
       });
+
+      for (const file of context.files) {
+        const data = {
+          name: file.path.split('/').pop() || file.path,
+          extension: file.path.includes('.') ? file.path.split('.').pop() : null,
+          size: Buffer.byteLength(file.content, 'utf-8'),
+          language: file.language,
+          content: file.content,
+          isTest: file.isTest,
+          isConfig: file.isConfig,
+          isDocumentation: file.isDocumentation,
+        };
+        await tx.repositoryFile.upsert({
+          where: { repositoryId_path: { repositoryId: repository.id, path: file.path } },
+          update: data,
+          create: { ...data, repositoryId: repository.id, path: file.path },
+        });
+      }
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      throw new ConflictError('Repository is already being persisted for this project or connection');
     }
-  });
+    throw error;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -354,7 +376,12 @@ export async function getDemoContext(input: IngestGitHubContextInput): Promise<R
   try {
     return await ingestGitHubContext(input);
   } catch (error) {
-    if (error instanceof ForbiddenError || error instanceof NotFoundError) {
+    if (
+      error instanceof ForbiddenError ||
+      error instanceof NotFoundError ||
+      error instanceof ConflictError ||
+      error instanceof UnauthorizedError
+    ) {
       throw error;
     }
     logger.warn('Live GitHub ingestion failed; falling back to mock repository context', {

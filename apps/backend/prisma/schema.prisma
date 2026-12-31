@@ -1,13 +1,12 @@
 // Prisma Schema for DevHandover AI
-// Database models for the project handover platform
-// SQLite-compatible: uses String for JSON, enums, and arrays
+// Database models for the project handover platform (PostgreSQL)
 
 generator client {
   provider = "prisma-client-js"
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -30,9 +29,45 @@ model User {
   assignedGaps  KnowledgeGap[] @relation("GapAssignee")
   ownedRisks    ProjectRisk[] @relation("RiskOwner")
   approvedDocs  HandoverDocument[] @relation("DocumentApprover")
+  reviewedDocs  HandoverDocument[] @relation("DocumentReviewer")
   githubConnection GitHubConnection?
+  oauthStates   OAuthState[]
+  revokedSessions RevokedSession[]
 
   @@map("users")
+}
+
+model RevokedSession {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String?
+  expiresAt DateTime
+  revokedAt DateTime @default(now())
+
+  user      User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("revoked_sessions")
+}
+
+model OAuthState {
+  id             String    @id @default(cuid())
+  stateHash      String    @unique
+  intent         String    @default("LINK") // LOGIN | LINK
+  userId         String?
+  browserBinding String
+  redirectUri    String?
+  expiresAt      DateTime
+  consumedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  user           User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([intent])
+  @@index([expiresAt])
+  @@map("oauth_states")
 }
 
 model Workspace {
@@ -116,9 +151,9 @@ model GitHubConnection {
 
 model Repository {
   id                String   @id @default(cuid())
-  githubId          String   @unique // GitHub repository ID (numeric as string)
+  githubId          String   // GitHub repository ID (numeric as string)
   name              String
-  fullName          String   @unique // owner/repo
+  fullName          String   // owner/repo
   url               String
   cloneUrl          String
   defaultBranch     String   @default("main")
@@ -144,6 +179,15 @@ model Repository {
   files             RepositoryFile[]
   ingestions        RepositoryIngestion[]
 
+  // Project-scoped uniqueness allows the same user/connection and different users
+  // to each persist the same GitHub repository in separate projects.
+  // Partial unique indexes for unlinked (projectId IS NULL) rows and the
+  // non-null ownership CHECK constraint are defined in SQL migrations because
+  // Prisma schema syntax cannot express partial indexes or CHECK constraints.
+  @@unique([projectId, githubId])
+  @@unique([projectId, fullName])
+  @@index([githubId])
+  @@index([fullName])
   @@index([projectId])
   @@index([githubConnectionId])
   @@map("repositories")
@@ -189,6 +233,7 @@ model RepositoryIngestion {
   error           String?
   errorDetails    String?  // JSON string for detailed error info
   startedAt       DateTime?
+  lastHeartbeatAt DateTime?
   completedAt     DateTime?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
@@ -198,6 +243,7 @@ model RepositoryIngestion {
 
   @@index([repositoryId, status])
   @@index([repositoryId, createdAt])
+  @@index([status, lastHeartbeatAt])
   @@map("repository_ingestions")
 }
 
@@ -312,12 +358,16 @@ model HandoverDocument {
   generatedBy String   @default("MANUAL") // MANUAL, AI_ASSISTED, AI_GENERATED
   approvedBy  String?
   approvedAt  DateTime?
+  reviewedBy  String?
+  reviewedAt  DateTime?
+  reviewFeedback String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
   project     Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
   author      User     @relation("DocumentAuthor", fields: [authorId], references: [id])
   approver    User?    @relation("DocumentApprover", fields: [approvedBy], references: [id])
+  reviewer    User?    @relation("DocumentReviewer", fields: [reviewedBy], references: [id])
   evidence    Evidence[]
 
   @@map("handover_documents")
@@ -336,4 +386,24 @@ model Evidence {
   document        HandoverDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
   @@map("evidence")
+}
+
+model RateLimitBucket {
+  key     String   @id
+  count   Int      @default(0)
+  resetAt DateTime
+
+  @@index([resetAt])
+  @@map("rate_limit_buckets")
+}
+
+model OperationLock {
+  key          String   @id
+  ownerToken   String
+  fencingToken BigInt   @default(1)
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+
+  @@index([expiresAt])
+  @@map("operation_locks")
 }

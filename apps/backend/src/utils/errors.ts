@@ -84,6 +84,16 @@ export class ServiceUnavailableError extends AppError {
   }
 }
 
+export class TooManyRequestsError extends AppError {
+  public readonly retryAfterSeconds: number;
+
+  constructor(message: string = 'Too many requests', retryAfterSeconds: number = 60) {
+    super(message, 429, 'RATE_LIMITED', { retryAfterSeconds }, true);
+    this.retryAfterSeconds = retryAfterSeconds;
+    Object.setPrototypeOf(this, TooManyRequestsError.prototype);
+  }
+}
+
 // Type guard to check if error is an AppError
 export const isAppError = (error: unknown): error is AppError => {
   return error instanceof AppError;

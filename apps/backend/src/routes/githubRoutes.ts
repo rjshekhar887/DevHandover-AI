@@ -18,6 +18,7 @@ import {
 } from '../controllers/githubController';
 import { validate } from '../middleware/validation';
 import { requireAuth } from '../middleware/auth';
+import { authRateLimiter, expensiveRateLimiter } from '../middleware/rateLimit';
 import {
   initiateOAuthSchema,
   listRepositoriesSchema,
@@ -48,6 +49,7 @@ router.get(
  */
 router.get(
   '/callback',
+  authRateLimiter,
   handleOAuthCallback
 );
 
@@ -114,6 +116,7 @@ router.get(
  */
 router.post(
   '/repositories/:owner/:repo/ingest',
+  expensiveRateLimiter,
   validate(repositoryParamsSchema),
   validate(startIngestionSchema),
   startIngestion

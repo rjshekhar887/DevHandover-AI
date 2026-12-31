@@ -20,6 +20,11 @@ const { prismaMock, aiServiceMock, authzMock } = vi.hoisted(() => ({
       create: vi.fn(),
       update: vi.fn(),
     },
+    operationLock: {
+      findFirst: vi.fn(),
+      deleteMany: vi.fn(),
+    },
+    $queryRaw: vi.fn(),
   },
   aiServiceMock: {
     buildMockContext: vi.fn(),
@@ -36,7 +41,7 @@ const { prismaMock, aiServiceMock, authzMock } = vi.hoisted(() => ({
 }));
 
 vi.mock('../config', () => ({
-  config: { JWT_SECRET: 'ai-route-test-secret' },
+  config: { JWT_SECRET: 'ai-route-test-secret', RATE_LIMIT_ENABLED: false, OPERATION_LOCK_TTL_MS: 60_000 },
   isDevelopment: false,
   isProduction: false,
   isTest: true,
@@ -83,6 +88,9 @@ describe('AI Handover Routes', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    prismaMock.$queryRaw.mockImplementation(async (_strings: unknown, _key: string, ownerToken: string) => [{ ownerToken, fencingToken: 1n }]);
+    prismaMock.operationLock.findFirst.mockResolvedValue({ key: 'mock-lock' });
+    prismaMock.operationLock.deleteMany.mockResolvedValue({ count: 1 });
     authzMock.requireProjectAccess.mockResolvedValue({
       id: PROJECT_ID,
       ownerId: USER_ID,
@@ -209,6 +217,68 @@ describe('AI Handover Routes', () => {
     expect(body.success).toBe(true);
     expect(body.data.progress).toEqual({ answered: 1, total: 1, percent: 100 });
     expect(body.data.handoverDocument.id).toBe('doc-1');
+  });
+
+  it('resets approval metadata atomically when answering a question updates an APPROVED document', async () => {
+    const initialInterview = {
+      id: 'int-1',
+      projectId: PROJECT_ID,
+      status: 'IN_PROGRESS',
+      questions: [
+        { id: 'q-1', interviewId: 'int-1', order: 1, category: 'TESTING', question: 'How are retries tested?', answer: null, isAnswered: false },
+      ],
+    };
+    const updatedInterview = {
+      ...initialInterview,
+      status: 'COMPLETED',
+      questions: [
+        { id: 'q-1', interviewId: 'int-1', order: 1, category: 'TESTING', question: 'How are retries tested?', answer: 'Updated answer.', isAnswered: true },
+      ],
+    };
+
+    aiServiceMock.getInterviewWithQuestions
+      .mockResolvedValueOnce(initialInterview)
+      .mockResolvedValueOnce(updatedInterview);
+    aiServiceMock.answerInterviewQuestion.mockResolvedValue(updatedInterview.questions[0]);
+    prismaMock.interview.update.mockResolvedValue({});
+    prismaMock.project.findUnique.mockResolvedValue({ name: 'Atlas Checkout', description: 'Checkout service' });
+    prismaMock.knowledgeGap.findMany.mockResolvedValue([]);
+    prismaMock.handoverDocument.findFirst.mockResolvedValue({
+      id: 'doc-approved',
+      projectId: PROJECT_ID,
+      status: 'APPROVED',
+      approvedBy: 'mgr-1',
+      approvedAt: new Date('2026-12-30T00:00:00Z'),
+    });
+    prismaMock.handoverDocument.update.mockResolvedValue({
+      id: 'doc-approved',
+      projectId: PROJECT_ID,
+      status: 'DRAFT',
+      approvedBy: null,
+      approvedAt: null,
+    });
+
+    const res = await fetch(`${baseUrl}/api/v1/ai/interviews/int-1/answer`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ questionId: 'q-1', answerText: 'Updated answer.' }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(prismaMock.handoverDocument.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'doc-approved' },
+      data: expect.objectContaining({
+        status: 'DRAFT',
+        approvedBy: null,
+        approvedAt: null,
+        reviewedBy: null,
+        reviewedAt: null,
+        reviewFeedback: null,
+      }),
+    }));
   });
 
   it('returns the handover summary with live markdown preview', async () => {

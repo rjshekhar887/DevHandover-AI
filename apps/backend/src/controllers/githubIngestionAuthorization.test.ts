@@ -14,6 +14,7 @@ const { prismaMock, githubServiceMock, ingestionServiceMock } = vi.hoisted(() =>
     },
     repository: {
       findFirst: vi.fn(),
+      findUnique: vi.fn(),
       create: vi.fn(),
       updateMany: vi.fn(),
     },
@@ -39,7 +40,7 @@ const PROJECT_B = `c${'q'.repeat(23)}2`;
 const REPOSITORY_ID = `c${'r'.repeat(23)}3`;
 
 vi.mock('../config', () => ({
-  config: { JWT_SECRET: 'github-ingestion-route-test-secret' },
+  config: { JWT_SECRET: 'github-ingestion-route-test-secret', RATE_LIMIT_ENABLED: false },
   isDevelopment: false,
   isProduction: false,
   isTest: true,
@@ -215,6 +216,44 @@ describe('GitHub ingestion project authorization', () => {
     expect(response.status).toBe(500);
     expect(body).not.toContain('test-token');
     expect(githubServiceMock.fetchRepository).not.toHaveBeenCalled();
+    expect(ingestionServiceMock.startRepositoryIngestion).not.toHaveBeenCalled();
+  });
+
+  it('rejects ingestion with 409 on concurrent P2002 conflict within the same connection or project', async () => {
+    const { Prisma } = await import('@prisma/client');
+    prismaMock.repository.findFirst.mockReset()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null);
+    githubServiceMock.fetchRepository.mockResolvedValueOnce({
+      id: 999,
+      name: 'project',
+      full_name: 'acme/project',
+      html_url: 'https://github.com/acme/project',
+      clone_url: 'https://github.com/acme/project.git',
+      default_branch: 'main',
+      language: 'TypeScript',
+      description: null,
+      private: false,
+      fork: false,
+      size: 10,
+      stargazers_count: 0,
+      forks_count: 0,
+      open_issues_count: 0,
+      pushed_at: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    });
+    prismaMock.repository.create.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+        code: 'P2002',
+        clientVersion: '5.22.0',
+      })
+    );
+
+    const response = await request(PROJECT_A);
+
+    expect(response.status).toBe(409);
+    expect(prismaMock.repository.updateMany).not.toHaveBeenCalled();
     expect(ingestionServiceMock.startRepositoryIngestion).not.toHaveBeenCalled();
   });
 });

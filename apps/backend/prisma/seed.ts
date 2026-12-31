@@ -49,7 +49,12 @@ async function main(): Promise<void> {
   });
 
   const repository = await prisma.repository.upsert({
-    where: { githubId: '9001001' },
+    where: {
+      projectId_githubId: {
+        projectId: project.id,
+        githubId: '9001001',
+      },
+    },
     update: { projectId: project.id, name: 'checkout-platform', fullName: 'atlas-demo/checkout-platform', url: 'https://github.com/atlas-demo/checkout-platform', cloneUrl: 'https://github.com/atlas-demo/checkout-platform.git', defaultBranch: 'main', language: 'TypeScript', description: 'Atlas demo commerce checkout platform', size: 12480, stargazersCount: 18, forksCount: 4, openIssuesCount: 3, githubCreatedAt: now, githubUpdatedAt: now },
     create: { githubId: '9001001', projectId: project.id, name: 'checkout-platform', fullName: 'atlas-demo/checkout-platform', url: 'https://github.com/atlas-demo/checkout-platform', cloneUrl: 'https://github.com/atlas-demo/checkout-platform.git', defaultBranch: 'main', language: 'TypeScript', description: 'Atlas demo commerce checkout platform', size: 12480, stargazersCount: 18, forksCount: 4, openIssuesCount: 3, githubCreatedAt: now, githubUpdatedAt: now },
   });

@@ -4,12 +4,19 @@
  */
 
 import { Request, Response } from 'express';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { config, isProduction } from '../config';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma/client';
 import { logger } from '../utils/logger';
 import { asyncHandler } from '../middleware/errorHandler';
-import { UnauthorizedError, BadRequestError, InternalServerError, NotFoundError } from '../utils/errors';
+import { UnauthorizedError, BadRequestError, ConflictError, InternalServerError, NotFoundError } from '../utils/errors';
+import {
+  appendQueryParams,
+  resolveSafeRedirectUri,
+  setSessionCookie,
+} from '../utils/cookies';
+import { signSessionToken } from './authController';
 import { projectAccessWhere, requireProjectAccess } from '../services/projectAuthorization';
 import { oauthCallbackSchema } from '../validators/githubValidator';
 import {
@@ -18,6 +25,7 @@ import {
   exchangeCodeForToken,
   fetchGitHubUser,
   fetchGitHubEmails,
+  findOrCreateUserByGitHubIdentity,
   upsertGitHubConnection,
   getGitHubConnection,
   deleteGitHubConnection,
@@ -29,21 +37,19 @@ import {
 } from '../services/githubService';
 import { startRepositoryIngestion, getIngestionStatus as getIngestionStatusService, getIngestedFiles } from '../services/ingestionService';
 
-// In-memory state store for OAuth (in production, use Redis with TTL)
+// Persistent, single-use OAuth state (compatible with multi-instance deployments)
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const OAUTH_BINDING_COOKIE = 'github_oauth_binding';
 const OAUTH_CALLBACK_PATH = `${config.API_PREFIX}/github/callback`;
-const oauthStateStore = new Map<string, {
-  userId: string;
-  browserBinding: string;
-  redirectUri?: string;
-  expiresAt: number;
-}>();
+
+function hashOAuthState(state: string): string {
+  return createHash('sha256').update(state, 'utf8').digest('hex');
+}
 
 const oauthBindingCookieOptions = {
   httpOnly: true,
   secure: isProduction,
-  sameSite: 'lax' as const,
+  sameSite: (isProduction ? 'none' : 'lax') as 'none' | 'lax',
   path: OAUTH_CALLBACK_PATH,
 };
 
@@ -73,16 +79,6 @@ function matchesOAuthBinding(expected: string, actual: string | undefined): bool
   return expectedBytes.length === actualBytes.length && timingSafeEqual(expectedBytes, actualBytes);
 }
 
-// Cleanup expired states every 5 minutes
-setInterval(() => {
-  const now = Date.now();
-  for (const [state, data] of oauthStateStore.entries()) {
-    if (data.expiresAt < now) {
-      oauthStateStore.delete(state);
-    }
-  }
-}, 5 * 60 * 1000);
-
 /**
  * GET /api/v1/github/auth
  * Initiate GitHub OAuth flow
@@ -93,18 +89,30 @@ export const initiateOAuth = asyncHandler(async (req: Request, res: Response): P
   }
 
   const { redirectUri } = req.query as { redirectUri?: string };
+  const safeRedirectUri = resolveSafeRedirectUri(redirectUri, '/github/callback');
   const state = generateOAuthState();
   const browserBinding = generateOAuthState();
 
-  // Bind the one-time state to this authenticated user and browser.
+  // Bind the one-time LINK state to this authenticated user and browser in PostgreSQL.
   const userId = req.user!.id;
+  const now = new Date(Date.now());
+  const expiresAt = new Date(now.getTime() + OAUTH_STATE_TTL_MS);
 
-  oauthStateStore.set(state, {
-    userId,
-    browserBinding,
-    redirectUri,
-    expiresAt: Date.now() + OAUTH_STATE_TTL_MS,
+  await prisma.oAuthState.create({
+    data: {
+      stateHash: hashOAuthState(state),
+      intent: 'LINK',
+      userId,
+      browserBinding,
+      redirectUri: safeRedirectUri,
+      expiresAt,
+    },
   });
+
+  // Best-effort cleanup of expired OAuth states.
+  void prisma.oAuthState.deleteMany({
+    where: { expiresAt: { lt: now } },
+  }).catch(() => undefined);
 
   const authUrl = buildOAuthUrl(state);
 
@@ -127,15 +135,42 @@ export const initiateOAuth = asyncHandler(async (req: Request, res: Response): P
  */
 export const handleOAuthCallback = asyncHandler(async (req: Request, res: Response): Promise<void> => {
   const state = typeof req.query.state === 'string' ? req.query.state : undefined;
-  const stateData = state ? oauthStateStore.get(state) : undefined;
-  if (state) oauthStateStore.delete(state);
   const browserBinding = readOAuthBindingCookie(req);
   clearOAuthBindingCookie(res);
 
+  if (!state) {
+    throw new BadRequestError('Invalid or expired OAuth state or browser binding');
+  }
+
+  const now = new Date(Date.now());
+  const stateHash = hashOAuthState(state);
+
+  const stateData = await prisma.$transaction(async (tx) => {
+    const record = await tx.oAuthState.findUnique({
+      where: { stateHash },
+    });
+    if (!record || record.consumedAt || record.expiresAt <= now) {
+      return null;
+    }
+
+    // Atomically mark state consumed so concurrent replays cannot succeed.
+    const claimed = await tx.oAuthState.updateMany({
+      where: {
+        id: record.id,
+        consumedAt: null,
+        expiresAt: { gt: now },
+      },
+      data: { consumedAt: now },
+    });
+    if (claimed.count !== 1) {
+      return null;
+    }
+
+    return record;
+  });
+
   if (
-    !state ||
     !stateData ||
-    stateData.expiresAt <= Date.now() ||
     !matchesOAuthBinding(stateData.browserBinding, browserBinding)
   ) {
     throw new BadRequestError('Invalid or expired OAuth state or browser binding');
@@ -147,11 +182,24 @@ export const handleOAuthCallback = asyncHandler(async (req: Request, res: Respon
   }
 
   const { code, error, error_description } = parsedCallback.data.query;
+  if (stateData.intent !== 'LOGIN' && stateData.intent !== 'LINK') {
+    throw new BadRequestError('Invalid OAuth state intent');
+  }
+  const isLoginIntent = stateData.intent === 'LOGIN';
+  if (!isLoginIntent && !stateData.userId) {
+    throw new BadRequestError('Invalid OAuth linking state');
+  }
+  const fallbackTarget = resolveSafeRedirectUri(
+    stateData.redirectUri ?? undefined,
+    isLoginIntent ? '/' : '/github/callback'
+  );
 
   if (error) {
-    logger.warn('GitHub OAuth error');
-    const frontendUrl = config.CORS_ORIGIN || 'http://localhost:5173';
-    const errorUrl = `${frontendUrl}/github/callback?error=${encodeURIComponent(error)}&error_description=${encodeURIComponent(error_description || '')}`;
+    logger.warn('GitHub OAuth error', { intent: stateData.intent });
+    const errorUrl = appendQueryParams(fallbackTarget, {
+      error,
+      ...(error_description ? { error_description } : {}),
+    });
     res.redirect(errorUrl);
     return;
   }
@@ -167,11 +215,31 @@ export const handleOAuthCallback = asyncHandler(async (req: Request, res: Respon
     // Fetch GitHub user profile
     const githubUser = await fetchGitHubUser(tokenResponse.access_token);
 
-    // Fetch primary email
+    // Fetch primary verified email
     const emails = await fetchGitHubEmails(tokenResponse.access_token);
     const primaryEmail = emails.find(e => e.primary && e.verified)?.email || githubUser.email;
 
-    // Store the connection on the authenticated platform user that initiated OAuth.
+    if (isLoginIntent) {
+      // Unauthenticated sign-in: identify/create strictly by stable githubId; never auto-merge by email.
+      const user = await findOrCreateUserByGitHubIdentity(
+        githubUser,
+        primaryEmail,
+        tokenResponse.access_token,
+        tokenResponse.scope
+      );
+
+      // Issue HttpOnly session cookie — NEVER pass JWT or GitHub token in redirect URL!
+      const sessionToken = signSessionToken(user);
+      setSessionCookie(res, sessionToken);
+      res.redirect(fallbackTarget);
+      return;
+    }
+
+    // Authenticated linking flow: require bound userId and reject cross-user GitHub ID conflicts.
+    if (!stateData.userId) {
+      throw new BadRequestError('Invalid OAuth linking state');
+    }
+
     await upsertGitHubConnection(
       stateData.userId,
       githubUser,
@@ -179,18 +247,17 @@ export const handleOAuthCallback = asyncHandler(async (req: Request, res: Respon
       tokenResponse.scope
     );
 
-    // Redirect to frontend with success
-    const frontendUrl = config.CORS_ORIGIN || 'http://localhost:5173';
-    const redirectUri = stateData.redirectUri || `${frontendUrl}/github/callback?connected=true`;
-    res.redirect(redirectUri);
+    res.redirect(fallbackTarget);
   } catch (error) {
+    const errorCode = error instanceof ConflictError
+      ? (isLoginIntent ? 'email_in_use' : 'github_already_linked')
+      : 'callback_failed';
     logger.error('OAuth callback failed', {
+      intent: stateData.intent,
       errorType: error instanceof Error ? error.name : 'UnknownError',
     });
 
-    const frontendUrl = config.CORS_ORIGIN || 'http://localhost:5173';
-    const errorUrl = `${frontendUrl}/github/callback?error=callback_failed`;
-    res.redirect(errorUrl);
+    res.redirect(appendQueryParams(fallbackTarget, { error: errorCode }));
   }
 });
 
@@ -277,50 +344,54 @@ export const listRepositories = asyncHandler(async (req: Request, res: Response)
     type: (type as any) || 'owner',
   });
 
-  // Store/update repositories in database
+  // Store/update repositories scoped strictly to this user's GitHub connection.
   for (const repo of result.repositories) {
-    await prisma.repository.upsert({
-      where: { githubId: repo.id.toString() },
-      update: {
-        name: repo.name,
-        fullName: repo.full_name,
-        url: repo.html_url,
-        cloneUrl: repo.clone_url,
-        defaultBranch: repo.default_branch,
-        language: repo.language,
-        description: repo.description,
-        isPrivate: repo.private,
-        isFork: repo.fork,
-        size: repo.size,
-        stargazersCount: repo.stargazers_count,
-        forksCount: repo.forks_count,
-        openIssuesCount: repo.open_issues_count,
-        pushedAt: repo.pushed_at ? new Date(repo.pushed_at) : null,
-        githubCreatedAt: new Date(repo.created_at),
-        githubUpdatedAt: new Date(repo.updated_at),
-        githubConnectionId: connection.id,
-      },
-      create: {
-        githubId: repo.id.toString(),
-        name: repo.name,
-        fullName: repo.full_name,
-        url: repo.html_url,
-        cloneUrl: repo.clone_url,
-        defaultBranch: repo.default_branch,
-        language: repo.language,
-        description: repo.description,
-        isPrivate: repo.private,
-        isFork: repo.fork,
-        size: repo.size,
-        stargazersCount: repo.stargazers_count,
-        forksCount: repo.forks_count,
-        openIssuesCount: repo.open_issues_count,
-        pushedAt: repo.pushed_at ? new Date(repo.pushed_at) : null,
-        githubCreatedAt: new Date(repo.created_at),
-        githubUpdatedAt: new Date(repo.updated_at),
-        githubConnectionId: connection.id,
-      },
+    const githubId = repo.id.toString();
+    const existing = await prisma.repository.findFirst({
+      where: { githubConnectionId: connection.id, githubId, projectId: null },
+      select: { id: true },
     });
+
+    const repoData = {
+      name: repo.name,
+      fullName: repo.full_name,
+      url: repo.html_url,
+      cloneUrl: repo.clone_url,
+      defaultBranch: repo.default_branch,
+      language: repo.language,
+      description: repo.description,
+      isPrivate: repo.private,
+      isFork: repo.fork,
+      size: repo.size,
+      stargazersCount: repo.stargazers_count,
+      forksCount: repo.forks_count,
+      openIssuesCount: repo.open_issues_count,
+      pushedAt: repo.pushed_at ? new Date(repo.pushed_at) : null,
+      githubCreatedAt: new Date(repo.created_at),
+      githubUpdatedAt: new Date(repo.updated_at),
+    };
+
+    if (existing) {
+      await prisma.repository.updateMany({
+        where: { id: existing.id, githubConnectionId: connection.id },
+        data: repoData,
+      });
+      continue;
+    }
+
+    try {
+      await prisma.repository.create({
+        data: {
+          githubId,
+          ...repoData,
+          githubConnectionId: connection.id,
+        },
+      });
+    } catch (error) {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) {
+        throw error;
+      }
+    }
   }
 
   res.json({
@@ -369,49 +440,44 @@ export const getRepository = asyncHandler(async (req: Request, res: Response): P
 
   const githubRepo = await fetchRepository(accessToken, owner, repo);
 
-  // Store/update in database
-  const repository = await prisma.repository.upsert({
-    where: { githubId: githubRepo.id.toString() },
-    update: {
-      name: githubRepo.name,
-      fullName: githubRepo.full_name,
-      url: githubRepo.html_url,
-      cloneUrl: githubRepo.clone_url,
-      defaultBranch: githubRepo.default_branch,
-      language: githubRepo.language,
-      description: githubRepo.description,
-      isPrivate: githubRepo.private,
-      isFork: githubRepo.fork,
-      size: githubRepo.size,
-      stargazersCount: githubRepo.stargazers_count,
-      forksCount: githubRepo.forks_count,
-      openIssuesCount: githubRepo.open_issues_count,
-      pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
-      githubCreatedAt: new Date(githubRepo.created_at),
-      githubUpdatedAt: new Date(githubRepo.updated_at),
-      githubConnectionId: connection.id,
-    },
-    create: {
-      githubId: githubRepo.id.toString(),
-      name: githubRepo.name,
-      fullName: githubRepo.full_name,
-      url: githubRepo.html_url,
-      cloneUrl: githubRepo.clone_url,
-      defaultBranch: githubRepo.default_branch,
-      language: githubRepo.language,
-      description: githubRepo.description,
-      isPrivate: githubRepo.private,
-      isFork: githubRepo.fork,
-      size: githubRepo.size,
-      stargazersCount: githubRepo.stargazers_count,
-      forksCount: githubRepo.forks_count,
-      openIssuesCount: githubRepo.open_issues_count,
-      pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
-      githubCreatedAt: new Date(githubRepo.created_at),
-      githubUpdatedAt: new Date(githubRepo.updated_at),
-      githubConnectionId: connection.id,
-    },
+  // Store/update strictly within this user's GitHub connection scope.
+  const githubId = githubRepo.id.toString();
+  const repoData = {
+    name: githubRepo.name,
+    fullName: githubRepo.full_name,
+    url: githubRepo.html_url,
+    cloneUrl: githubRepo.clone_url,
+    defaultBranch: githubRepo.default_branch,
+    language: githubRepo.language,
+    description: githubRepo.description,
+    isPrivate: githubRepo.private,
+    isFork: githubRepo.fork,
+    size: githubRepo.size,
+    stargazersCount: githubRepo.stargazers_count,
+    forksCount: githubRepo.forks_count,
+    openIssuesCount: githubRepo.open_issues_count,
+    pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
+    githubCreatedAt: new Date(githubRepo.created_at),
+    githubUpdatedAt: new Date(githubRepo.updated_at),
+  };
+
+  const existing = await prisma.repository.findFirst({
+    where: { githubConnectionId: connection.id, githubId, projectId: null },
+    select: { id: true },
   });
+
+  const repository = existing
+    ? await prisma.repository.update({
+        where: { id: existing.id },
+        data: repoData,
+      })
+    : await prisma.repository.create({
+        data: {
+          githubId,
+          ...repoData,
+          githubConnectionId: connection.id,
+        },
+      });
 
   res.json({
     success: true,
@@ -499,36 +565,56 @@ export const startIngestion = asyncHandler(async (req: Request, res: Response): 
     await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER']);
   }
 
-  // Find or create repository record
-  let repository = await prisma.repository.findFirst({
-    where: { fullName: `${owner}/${repo}`, githubConnectionId: connection.id },
-  });
+  // Find repository scoped to the target project (when given) or the caller's unlinked connection.
+  // This lets the same user/connection ingest the same GitHub repository into multiple projects
+  // without reassigning or overwriting another project's record.
+  let repository = projectId
+    ? await prisma.repository.findFirst({
+        where: { fullName: `${owner}/${repo}`, projectId },
+      })
+    : await prisma.repository.findFirst({
+        where: { fullName: `${owner}/${repo}`, githubConnectionId: connection.id, projectId: null },
+      });
+
+  if (!repository && projectId) {
+    repository = await prisma.repository.findFirst({
+      where: { fullName: `${owner}/${repo}`, githubConnectionId: connection.id, projectId: null },
+    });
+  }
 
   if (!repository) {
-    // Fetch from GitHub and create
+    // Fetch from GitHub and create scoped to this user's connection (and target project if given).
     const githubRepo = await fetchRepository(accessToken, owner, repo);
-    repository = await prisma.repository.create({
-      data: {
-        githubId: githubRepo.id.toString(),
-        name: githubRepo.name,
-        fullName: githubRepo.full_name,
-        url: githubRepo.html_url,
-        cloneUrl: githubRepo.clone_url,
-        defaultBranch: githubRepo.default_branch,
-        language: githubRepo.language,
-        description: githubRepo.description,
-        isPrivate: githubRepo.private,
-        isFork: githubRepo.fork,
-        size: githubRepo.size,
-        stargazersCount: githubRepo.stargazers_count,
-        forksCount: githubRepo.forks_count,
-        openIssuesCount: githubRepo.open_issues_count,
-        pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
-        githubCreatedAt: new Date(githubRepo.created_at),
-        githubUpdatedAt: new Date(githubRepo.updated_at),
-        githubConnectionId: connection.id,
-      },
-    });
+    try {
+      repository = await prisma.repository.create({
+        data: {
+          githubId: githubRepo.id.toString(),
+          name: githubRepo.name,
+          fullName: githubRepo.full_name,
+          url: githubRepo.html_url,
+          cloneUrl: githubRepo.clone_url,
+          defaultBranch: githubRepo.default_branch,
+          language: githubRepo.language,
+          description: githubRepo.description,
+          isPrivate: githubRepo.private,
+          isFork: githubRepo.fork,
+          size: githubRepo.size,
+          stargazersCount: githubRepo.stargazers_count,
+          forksCount: githubRepo.forks_count,
+          openIssuesCount: githubRepo.open_issues_count,
+          pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
+          githubCreatedAt: new Date(githubRepo.created_at),
+          githubUpdatedAt: new Date(githubRepo.updated_at),
+          projectId: projectId ?? null,
+          githubConnectionId: connection.id,
+        },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictError('Repository is already registered in this connection or project');
+      }
+      throw error;
+    }
   }
 
   const repositoryRecord = repository;

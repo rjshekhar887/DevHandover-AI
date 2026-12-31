@@ -7,7 +7,8 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { prisma } from '../prisma/client';
 import { logger } from '../utils/logger';
 import { fetchRepositoryTree, fetchFileContent, GitHubTreeItem, GitHubFileContent } from './githubService';
-import { BadRequestError, NotFoundError, ServiceUnavailableError } from '../utils/errors';
+import { BadRequestError, ConflictError, NotFoundError, ServiceUnavailableError } from '../utils/errors';
+import { isProduction } from '../config';
 import { projectAccessWhere } from './projectAuthorization';
 
 type IngestionClient = PrismaClient | Prisma.TransactionClient;
@@ -47,6 +48,39 @@ async function findAuthorizedIngestion(
 const MAX_FILE_SIZE = 1024 * 1024; // 1MB per file
 const MAX_TOTAL_SIZE = 50 * 1024 * 1024; // 50MB total
 const MAX_FILE_COUNT = 5000;
+const STALE_INGESTION_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes without heartbeat
+
+/**
+ * Safely recovers crashed/stalled PENDING or PROCESSING ingestion rows whose
+ * heartbeat has gone stale, without interrupting live workers.
+ */
+export async function recoverStaleIngestions(
+  staleAfterMs = STALE_INGESTION_TIMEOUT_MS,
+  repositoryId?: string,
+  db: IngestionClient = prisma
+): Promise<number> {
+  const now = new Date();
+  const cutoff = new Date(now.getTime() - staleAfterMs);
+
+  const result = await db.repositoryIngestion.updateMany({
+    where: {
+      ...(repositoryId ? { repositoryId } : {}),
+      status: { in: ['PENDING', 'PROCESSING'] },
+      OR: [
+        { lastHeartbeatAt: { lt: cutoff } },
+        { lastHeartbeatAt: null, startedAt: { lt: cutoff } },
+        { lastHeartbeatAt: null, startedAt: null, createdAt: { lt: cutoff } },
+      ],
+    },
+    data: {
+      status: 'FAILED',
+      error: 'Ingestion timed out or worker crashed',
+      completedAt: now,
+    },
+  });
+
+  return result.count;
+}
 const EXCLUDED_DIRS = ['.git', 'node_modules', 'dist', 'build', 'vendor', 'coverage', '.next', '.nuxt', 'target', 'out', 'bin', 'obj'];
 const EXCLUDED_EXTENSIONS = ['.lock', '.log', '.map', '.min.js', '.min.css'];
 const TEXT_EXTENSIONS = [
@@ -301,18 +335,48 @@ export async function startRepositoryIngestion(
   repo: string,
   branch: string
 ) {
-  // Create ingestion record
-  const ingestion = await prisma.repositoryIngestion.create({
-    data: {
+  // Recover any stale/crashed ingestion for this repository before acquiring the slot.
+  await recoverStaleIngestions(STALE_INGESTION_TIMEOUT_MS, repositoryId);
+
+  // Prevent duplicate concurrent ingestion jobs for the same repository.
+  const activeIngestion = await prisma.repositoryIngestion.findFirst({
+    where: {
       repositoryId,
-      status: 'PROCESSING',
-      startedAt: new Date(),
+      status: { in: ['PENDING', 'PROCESSING'] },
     },
+    select: { id: true },
   });
+  if (activeIngestion) {
+    throw new ConflictError('An ingestion is already in progress for this repository');
+  }
+
+  // Create ingestion record atomically; PostgreSQL partial unique index
+  // (repository_ingestions_active_unique_idx) rejects duplicate active jobs across instances.
+  let ingestion;
+  const startedAt = new Date();
+  try {
+    ingestion = await prisma.repositoryIngestion.create({
+      data: {
+        repositoryId,
+        status: 'PROCESSING',
+        startedAt,
+        lastHeartbeatAt: startedAt,
+      },
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      throw new ConflictError('An ingestion is already in progress for this repository');
+    }
+    throw error;
+  }
 
   // Start ingestion asynchronously
   processIngestion(ingestion.id, accessToken, owner, repo, branch).catch(error => {
-    logger.error('Ingestion failed', { ingestionId: ingestion.id, error });
+    logger.error('Ingestion failed', {
+      ingestionId: ingestion.id,
+      errorType: error instanceof Error ? error.name : 'UnknownError',
+      message: error instanceof Error ? error.message : 'Unknown error',
+    });
   });
 
   return ingestion;
@@ -339,8 +403,16 @@ async function processIngestion(
       .filter(item => isTextFile(item.path))
       .filter(item => (item.size || 0) <= MAX_FILE_SIZE);
 
-    // Limit file count
-    const filesToProcess = relevantFiles.slice(0, MAX_FILE_COUNT);
+    // Enforce MAX_TOTAL_SIZE budget across selected files.
+    const filesToProcess: GitHubTreeItem[] = [];
+    let accumulatedSize = 0;
+    for (const item of relevantFiles) {
+      if (filesToProcess.length >= MAX_FILE_COUNT) break;
+      const itemSize = item.size || 0;
+      if (accumulatedSize + itemSize > MAX_TOTAL_SIZE) continue;
+      filesToProcess.push(item);
+      accumulatedSize += itemSize;
+    }
 
     // Update ingestion with totals
     await prisma.repositoryIngestion.update({
@@ -402,14 +474,19 @@ async function processIngestion(
           processedFiles++;
           processedSize += fileContent.size;
 
-          // Update progress
-          await prisma.repositoryIngestion.update({
-            where: { id: ingestionId },
+          // Guarded heartbeat & progress update: stop immediately if recovered/failed.
+          const progressUpdate = await prisma.repositoryIngestion.updateMany({
+            where: { id: ingestionId, status: { in: ['PENDING', 'PROCESSING'] } },
             data: {
               processedFiles,
               processedSize,
+              lastHeartbeatAt: new Date(),
             },
           });
+          if (progressUpdate.count !== 1) {
+            logger.warn('Ingestion worker aborted because job is no longer active', { ingestionId });
+            return;
+          }
         } catch (fileError) {
           logger.warn('Failed to process file', { path: file.path, error: fileError });
           // Continue with other files
@@ -417,9 +494,9 @@ async function processIngestion(
       }
     }
 
-    // Mark as completed
-    await prisma.repositoryIngestion.update({
-      where: { id: ingestionId },
+    // Atomic completion guard: never overwrite FAILED (recovered) back to COMPLETED.
+    const completion = await prisma.repositoryIngestion.updateMany({
+      where: { id: ingestionId, status: { in: ['PENDING', 'PROCESSING'] } },
       data: {
         status: 'COMPLETED',
         completedAt: new Date(),
@@ -427,17 +504,29 @@ async function processIngestion(
         processedSize,
       },
     });
+    if (completion.count !== 1) {
+      logger.warn('Ingestion worker completion rejected because job is no longer active', { ingestionId });
+      return;
+    }
 
     logger.info('Ingestion completed', { ingestionId, processedFiles });
   } catch (error) {
-    logger.error('Ingestion failed', { ingestionId, error });
+    logger.error('Ingestion failed', {
+      ingestionId,
+      errorType: error instanceof Error ? error.name : 'UnknownError',
+      message: error instanceof Error ? error.message : 'Unknown error',
+    });
 
-    await prisma.repositoryIngestion.update({
-      where: { id: ingestionId },
+    await prisma.repositoryIngestion.updateMany({
+      where: { id: ingestionId, status: { in: ['PENDING', 'PROCESSING'] } },
       data: {
         status: 'FAILED',
         error: error instanceof Error ? error.message : 'Unknown error',
-        errorDetails: JSON.stringify({ stack: error instanceof Error ? error.stack : undefined }),
+        errorDetails: JSON.stringify(
+          isProduction
+            ? { errorType: error instanceof Error ? error.name : 'UnknownError' }
+            : { errorType: error instanceof Error ? error.name : 'UnknownError', stack: error instanceof Error ? error.stack : undefined }
+        ),
         completedAt: new Date(),
       },
     });

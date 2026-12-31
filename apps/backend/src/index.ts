@@ -8,8 +8,10 @@ import app from './app';
 import { config } from './config';
 import { logger, logError } from './utils/logger';
 import { prisma } from './prisma/client';
+import { startAuthCleanupScheduler } from './services/cleanupService';
 
 const PORT = config.PORT;
+const stopCleanupScheduler = startAuthCleanupScheduler();
 
 const server = app.listen(PORT, () => {
   logger.info(`🚀 Server started`, {
@@ -22,6 +24,7 @@ const server = app.listen(PORT, () => {
 // Graceful shutdown
 const shutdown = async (signal: string) => {
   logger.info(`${signal} received, starting graceful shutdown...`);
+  stopCleanupScheduler();
 
   server.close(async () => {
     logger.info('HTTP server closed');

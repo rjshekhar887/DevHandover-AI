@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "fix/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: devhandover_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d devhandover_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://postgres:test_password@127.0.0.1:5432/devhandover_test?schema=public
+      TEST_DATABASE_URL: postgresql://postgres:test_password@127.0.0.1:5432/devhandover_test?schema=public
+      JWT_SECRET: ci-test-jwt-secret-placeholder-value
+      OAUTH_TOKEN_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      OAUTH_TOKEN_ENCRYPTION_KEY_ID: v1
+      DEMO_MODE: "false"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run db:generate
+
+      - run: npm run db:migrate:deploy --workspace=apps/backend
+
+      - run: npm run db:migrate:status --workspace=apps/backend
+
+      - run: npm test --workspace=apps/backend
+
+      - run: npm test --workspace=apps/frontend
+
+      - run: npx --workspace=apps/frontend playwright install --with-deps chromium
+
+      - run: npm run test:e2e --workspace=apps/frontend
+
+      - run: npm run build --workspace=apps/backend
+
+      - run: npm run build --workspace=apps/frontend

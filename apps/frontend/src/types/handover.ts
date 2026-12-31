@@ -75,13 +75,20 @@ export interface HandoverDocument {
   generatedBy: string;
   markdown?: string | null;
   content?: string;
+  approvedBy?: string | null;
+  approvedAt?: string | null;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+  reviewFeedback?: string | null;
+  approver?: { id: string; name?: string | null; email: string } | null;
+  reviewer?: { id: string; name?: string | null; email: string } | null;
   updatedAt?: string;
 }
 
 export interface StartHandoverResponse {
   projectId: string;
   context: {
-    source: 'GITHUB_PAT' | 'GITHUB_PUBLIC' | 'DATABASE' | 'MOCK';
+    source: 'GITHUB_OAUTH' | 'GITHUB_PAT' | 'GITHUB_PUBLIC' | 'DATABASE' | 'MOCK';
     repository: {
       fullName: string;
       defaultBranch: string;
@@ -111,6 +118,7 @@ export interface SubmitAnswerResponse {
 
 export interface HandoverSummaryResponse {
   project: Project;
+  currentUserRole?: 'OWNER' | 'MEMBER' | 'VIEWER';
   knowledgeGaps: KnowledgeGap[];
   interview: Interview | null;
   transcript: TranscriptEntry[];

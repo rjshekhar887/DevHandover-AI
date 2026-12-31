@@ -14,6 +14,7 @@ import {
 } from '../controllers/projectController';
 import { validate } from '../middleware/validation';
 import { requireAuth } from '../middleware/auth';
+import { expensiveRateLimiter } from '../middleware/rateLimit';
 import { analyzeProjectSchema } from '../validators/analysisValidator';
 import {
   createProjectSchema,
@@ -66,6 +67,7 @@ router.get(
  */
 router.post(
   '/:id/analyze',
+  expensiveRateLimiter,
   validate(analyzeProjectSchema),
   startProjectAnalysis
 );

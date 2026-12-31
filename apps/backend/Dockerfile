@@ -1,5 +1,5 @@
 # DevHandover AI backend image
-FROM node:20-bookworm-slim AS builder
+FROM node:24-bookworm-slim AS builder
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends openssl ca-certificates \
@@ -19,7 +19,7 @@ RUN rm -f apps/backend/tsconfig.tsbuildinfo \
   && npm run db:generate --workspace=apps/backend \
   && npm run build --workspace=apps/backend
 
-FROM node:20-bookworm-slim AS runtime
+FROM node:24-bookworm-slim AS runtime
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends openssl ca-certificates \

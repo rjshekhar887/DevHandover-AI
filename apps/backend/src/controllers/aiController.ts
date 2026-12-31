@@ -7,7 +7,8 @@ import { Request, Response } from 'express';
 import type { HandoverDocument, KnowledgeGap } from '@prisma/client';
 import { prisma } from '../prisma/client';
 import { asyncHandler } from '../middleware/errorHandler';
-import { BadRequestError, NotFoundError } from '../utils/errors';
+import { BadRequestError, ConflictError, NotFoundError } from '../utils/errors';
+import { withConcurrencyLock } from '../utils/concurrency';
 import { requireProjectAccess } from '../services/projectAuthorization';
 import {
   answerInterviewQuestion,
@@ -20,7 +21,12 @@ import {
   type InterviewWithQuestions,
   type RepositoryContext,
 } from '../services/ai';
-import type { StartHandoverInput, SubmitAnswerInput } from '../validators/aiValidator';
+import type {
+  ReviewDocumentInput,
+  StartHandoverInput,
+  SubmitAnswerInput,
+  SubmitDocumentReviewInput,
+} from '../validators/aiValidator';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -91,7 +97,7 @@ async function upsertHandoverDraft(
   authorId: string,
   interview: InterviewWithQuestions
 ): Promise<HandoverDocument> {
-  const [project, gaps, existingDraft] = await Promise.all([
+  const [project, gaps, existingDoc] = await Promise.all([
     prisma.project.findUnique({
       where: { id: projectId },
       select: { name: true, description: true },
@@ -101,7 +107,7 @@ async function upsertHandoverDraft(
       orderBy: { createdAt: 'asc' },
     }),
     prisma.handoverDocument.findFirst({
-      where: { projectId, status: 'DRAFT' },
+      where: { projectId },
       orderBy: { updatedAt: 'desc' },
     }),
   ]);
@@ -124,13 +130,21 @@ async function upsertHandoverDraft(
     updatedAt: new Date().toISOString(),
   });
 
-  if (existingDraft) {
+  if (existingDoc) {
+    // Atomically reset approval/review metadata whenever handover content changes
+    // so edited or regenerated content can never stay marked APPROVED or IN_REVIEW.
     return prisma.handoverDocument.update({
-      where: { id: existingDraft.id },
+      where: { id: existingDoc.id },
       data: {
         content,
         markdown,
         generatedBy: 'AI_ASSISTED',
+        status: 'DRAFT',
+        approvedBy: null,
+        approvedAt: null,
+        reviewedBy: null,
+        reviewedAt: null,
+        reviewFeedback: null,
       },
     });
   }
@@ -171,63 +185,77 @@ export const startHandoverPipeline = asyncHandler(async (req: Request, res: Resp
     interviewType,
   } = req.body as StartHandoverInput;
 
-  // 1. Context ingestion
-  let context: RepositoryContext;
-  if (useMock) {
-    await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER']);
-    context = buildMockContext(projectId);
-  } else if (repoOwner && repoName) {
-    context = await getDemoContext({
-      projectId,
-      userId,
-      owner: repoOwner,
-      repo: repoName,
-      branch,
-      maxFiles,
-      persist: true,
-    });
-  } else {
-    try {
-      context = await loadProjectContext(projectId, userId);
-    } catch (error) {
-      if (error instanceof NotFoundError || error instanceof BadRequestError) {
-        throw new BadRequestError(
-          'No ingested repository context found for this project. Provide repoOwner and repoName, ingest a repository first, or set useMock: true.'
-        );
+  const payload = await withConcurrencyLock(
+    `handover:${projectId}`,
+    'A handover pipeline is already running for this project. Please wait for it to finish.',
+    async (lock) => {
+      // 1. Context ingestion
+      let context: RepositoryContext;
+      if (useMock) {
+        await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER']);
+        context = buildMockContext(projectId);
+      } else if (repoOwner && repoName) {
+        context = await getDemoContext({
+          projectId,
+          userId,
+          owner: repoOwner,
+          repo: repoName,
+          branch,
+          maxFiles,
+          persist: true,
+        });
+      } else {
+        try {
+          context = await loadProjectContext(projectId, userId);
+        } catch (error) {
+          if (error instanceof NotFoundError || error instanceof BadRequestError) {
+            throw new BadRequestError(
+              'No ingested repository context found for this project. Provide repoOwner and repoName, ingest a repository first, or set useMock: true.'
+            );
+          }
+          throw error;
+        }
       }
-      throw error;
+
+      // Fencing check before mutating gaps/interviews
+      await lock.assertStillOwned();
+
+      // 2. Knowledge gap detection
+      const gapResult = await detectKnowledgeGaps(context, userId, {
+        replaceExisting: replaceExistingGaps,
+        heuristicsOnly,
+      });
+
+      // Fencing check before creating interview questions
+      await lock.assertStillOwned();
+
+      // 3. Initial interview question generation
+      const interview = await generateInitialInterview({
+        projectId,
+        requestedById: userId,
+        maxQuestions,
+        type: interviewType,
+      });
+
+      return {
+        projectId,
+        context: {
+          source: context.source,
+          repository: context.repository,
+          fileCount: context.files.length,
+          totalPaths: context.allPaths.length,
+          ingestedAt: context.ingestedAt,
+        },
+        gapDetectionMode: gapResult.mode,
+        knowledgeGaps: gapResult.gaps,
+        interview,
+      };
     }
-  }
-
-  // 2. Knowledge gap detection
-  const gapResult = await detectKnowledgeGaps(context, userId, {
-    replaceExisting: replaceExistingGaps,
-    heuristicsOnly,
-  });
-
-  // 3. Initial interview question generation
-  const interview = await generateInitialInterview({
-    projectId,
-    requestedById: userId,
-    maxQuestions,
-    type: interviewType,
-  });
+  );
 
   res.status(201).json({
     success: true,
-    data: {
-      projectId,
-      context: {
-        source: context.source,
-        repository: context.repository,
-        fileCount: context.files.length,
-        totalPaths: context.allPaths.length,
-        ingestedAt: context.ingestedAt,
-      },
-      gapDetectionMode: gapResult.mode,
-      knowledgeGaps: gapResult.gaps,
-      interview,
-    },
+    data: payload,
   });
 });
 
@@ -294,7 +322,7 @@ export const getHandoverSummary = asyncHandler(async (req: Request, res: Respons
   const userId = req.user!.id;
   const { projectId } = req.params;
 
-  await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER', 'VIEWER']);
+  const access = await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER', 'VIEWER']);
 
   const [project, knowledgeGaps, latestInterview, handoverDocument] = await Promise.all([
     prisma.project.findUnique({
@@ -321,7 +349,11 @@ export const getHandoverSummary = asyncHandler(async (req: Request, res: Respons
     prisma.handoverDocument.findFirst({
       where: { projectId },
       orderBy: { updatedAt: 'desc' },
-      include: { evidence: true },
+      include: {
+        evidence: true,
+        approver: { select: { id: true, name: true, email: true } },
+        reviewer: { select: { id: true, name: true, email: true } },
+      },
     }),
   ]);
 
@@ -338,11 +370,146 @@ export const getHandoverSummary = asyncHandler(async (req: Request, res: Respons
     success: true,
     data: {
       project,
+      currentUserRole: access.role,
       knowledgeGaps,
       interview: latestInterview,
       transcript,
       handoverDocument,
       markdownPreview,
     },
+  });
+});
+
+const documentReviewInclude = {
+  evidence: true,
+  approver: { select: { id: true, name: true, email: true } },
+  reviewer: { select: { id: true, name: true, email: true } },
+};
+
+/**
+ * POST /api/v1/ai/documents/:documentId/submit-review
+ * Moves a DRAFT handover document to IN_REVIEW (allowed for project OWNER or MEMBER).
+ */
+export const submitDocumentForReview = asyncHandler(async (req: Request, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const { documentId } = req.params;
+  const { expectedUpdatedAt } = (req.body || {}) as NonNullable<SubmitDocumentReviewInput>;
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const existing = await tx.handoverDocument.findUnique({
+      where: { id: documentId },
+      select: { id: true, projectId: true, status: true, updatedAt: true },
+    });
+    if (!existing) {
+      throw new NotFoundError('HandoverDocument', documentId);
+    }
+
+    await requireProjectAccess(existing.projectId, userId, ['OWNER', 'MEMBER'], tx);
+
+    if (existing.status !== 'DRAFT') {
+      throw new ConflictError(`Only DRAFT documents can be submitted for review (current status: ${existing.status})`);
+    }
+    if (expectedUpdatedAt && existing.updatedAt.toISOString() !== new Date(expectedUpdatedAt).toISOString()) {
+      throw new ConflictError('Document was updated by someone else; refresh and try again');
+    }
+
+    const result = await tx.handoverDocument.updateMany({
+      where: {
+        id: documentId,
+        status: 'DRAFT',
+        updatedAt: existing.updatedAt,
+      },
+      data: {
+        status: 'IN_REVIEW',
+      },
+    });
+    if (result.count !== 1) {
+      throw new ConflictError('Document status changed concurrently; refresh and try again');
+    }
+
+    return tx.handoverDocument.findUniqueOrThrow({
+      where: { id: documentId },
+      include: documentReviewInclude,
+    });
+  });
+
+  res.json({
+    success: true,
+    data: { handoverDocument: updated },
+  });
+});
+
+/**
+ * POST /api/v1/ai/documents/:documentId/review
+ * Manager approval decision (OWNER role only: project owner or workspace OWNER/ADMIN).
+ * Valid transitions:
+ *   - IN_REVIEW -> APPROVED (decision: 'APPROVE')
+ *   - IN_REVIEW -> DRAFT    (decision: 'REQUEST_CHANGES', requires feedback)
+ */
+export const reviewHandoverDocument = asyncHandler(async (req: Request, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const { documentId } = req.params;
+  const { decision, feedback, expectedUpdatedAt } = req.body as ReviewDocumentInput;
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const existing = await tx.handoverDocument.findUnique({
+      where: { id: documentId },
+      select: { id: true, projectId: true, status: true, updatedAt: true },
+    });
+    if (!existing) {
+      throw new NotFoundError('HandoverDocument', documentId);
+    }
+
+    // Only managers (project OWNER or workspace OWNER/ADMIN) may approve or request changes.
+    await requireProjectAccess(existing.projectId, userId, ['OWNER'], tx);
+
+    if (existing.status !== 'IN_REVIEW') {
+      throw new ConflictError(`Only IN_REVIEW documents can be reviewed (current status: ${existing.status})`);
+    }
+    if (expectedUpdatedAt && existing.updatedAt.toISOString() !== new Date(expectedUpdatedAt).toISOString()) {
+      throw new ConflictError('Document was updated by someone else; refresh and try again');
+    }
+
+    const now = new Date();
+    const trimmedFeedback = feedback?.trim() || null;
+    const isApprove = decision === 'APPROVE';
+
+    const result = await tx.handoverDocument.updateMany({
+      where: {
+        id: documentId,
+        status: 'IN_REVIEW',
+        updatedAt: existing.updatedAt,
+      },
+      data: isApprove
+        ? {
+            status: 'APPROVED',
+            approvedBy: userId,
+            approvedAt: now,
+            reviewedBy: userId,
+            reviewedAt: now,
+            reviewFeedback: trimmedFeedback,
+          }
+        : {
+            status: 'DRAFT',
+            approvedBy: null,
+            approvedAt: null,
+            reviewedBy: userId,
+            reviewedAt: now,
+            reviewFeedback: trimmedFeedback,
+          },
+    });
+    if (result.count !== 1) {
+      throw new ConflictError('Document status changed concurrently; refresh and try again');
+    }
+
+    return tx.handoverDocument.findUniqueOrThrow({
+      where: { id: documentId },
+      include: documentReviewInclude,
+    });
+  });
+
+  res.json({
+    success: true,
+    data: { handoverDocument: updated },
   });
 });

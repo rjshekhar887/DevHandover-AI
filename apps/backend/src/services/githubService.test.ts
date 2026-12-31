@@ -21,10 +21,14 @@ const { configMock, prismaMock } = vi.hoisted(() => ({
     JWT_SECRET: 'test-secret',
     JWT_EXPIRES_IN: '7d',
     LOG_LEVEL: 'info' as const,
+    OAUTH_TOKEN_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    OAUTH_TOKEN_ENCRYPTION_KEY_ID: 'v1',
+    OAUTH_TOKEN_ENCRYPTION_PREVIOUS_KEYS: '',
     GITHUB_PAT: undefined as string | undefined,
   },
   prismaMock: {
     gitHubConnection: {
+      findUnique: vi.fn(),
       upsert: vi.fn(),
       delete: vi.fn(),
     },
@@ -51,6 +55,7 @@ import {
   generateOAuthState,
   buildOAuthUrl,
   resolveGitHubToken,
+  shouldPreserveExistingToken,
   upsertGitHubConnection,
   deleteGitHubConnection,
 } from './githubService';
@@ -66,6 +71,7 @@ import {
 describe('GitHub Service', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    prismaMock.gitHubConnection.findUnique.mockResolvedValue(null);
     prismaMock.$transaction.mockImplementation(
       async (callback: (tx: typeof prismaMock) => Promise<unknown>) => callback(prismaMock)
     );
@@ -108,13 +114,15 @@ describe('GitHub Service', () => {
       html_url: 'https://github.com/test-user',
     };
 
-    it('persists the connection token and profile in one transaction without logging it', async () => {
+    it('encrypts the connection token and persists profile in one transaction without logging plaintext', async () => {
       await upsertGitHubConnection(userId, githubUser, token, 'repo');
 
       expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
       const connectionData = prismaMock.gitHubConnection.upsert.mock.calls[0][0];
-      expect(connectionData.create.accessToken).toBe(token);
-      expect(connectionData.update.accessToken).toBe(token);
+      expect(connectionData.create.accessToken).toMatch(/^enc:v1:v1:/);
+      expect(connectionData.update.accessToken).toMatch(/^enc:v1:v1:/);
+      expect(connectionData.create.accessToken).not.toContain(token);
+      expect(connectionData.update.accessToken).not.toContain(token);
       expect(prismaMock.user.update.mock.calls[0][0].data.githubLogin).toBe('test-user');
       const loggedValues = JSON.stringify([
         vi.mocked(logger.error).mock.calls,
@@ -142,14 +150,14 @@ describe('GitHub Service', () => {
       expect(prismaMock.user.update).not.toHaveBeenCalled();
     });
 
-    it('resolves the stored token, falls back to GITHUB_PAT, and fails when neither exists', () => {
+    it('resolves only the stored token and never falls back to GITHUB_PAT', () => {
       expect(resolveGitHubToken('stored-token')).toBe('stored-token');
 
       try {
         configMock.GITHUB_PAT = 'env-pat';
-        expect(resolveGitHubToken(null)).toBe('env-pat');
-        configMock.GITHUB_PAT = undefined;
+        expect(() => resolveGitHubToken(null)).toThrow('No GitHub token available');
         expect(() => resolveGitHubToken('')).toThrow('No GitHub token available');
+        expect(() => resolveGitHubToken('   ')).toThrow('No GitHub token available');
       } finally {
         configMock.GITHUB_PAT = undefined;
       }
@@ -171,6 +179,14 @@ describe('GitHub Service', () => {
 
       await expect(deleteGitHubConnection(userId)).rejects.toThrow('synthetic clear failure');
       expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves higher-permission repo token when signing in with minimal scopes', () => {
+      expect(shouldPreserveExistingToken('repo read:user user:email', 'read:user user:email', null)).toBe(true);
+      expect(shouldPreserveExistingToken('repo,read:user,user:email', 'read:user user:email', null)).toBe(true);
+      expect(shouldPreserveExistingToken('read:user user:email', 'read:user user:email', null)).toBe(false);
+      expect(shouldPreserveExistingToken('read:user user:email', 'repo read:user user:email', null)).toBe(false);
+      expect(shouldPreserveExistingToken('repo read:user user:email', 'read:user user:email', new Date())).toBe(false);
     });
   });
 });
