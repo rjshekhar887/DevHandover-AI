@@ -10,7 +10,9 @@ import {
   getHandoverSummary,
   listProjects,
   logout,
+  reviewHandoverDocument,
   startHandover,
+  submitDocumentForReview,
   submitInterviewAnswer,
   type AuthConfig,
 } from './lib/api';
@@ -67,8 +69,12 @@ export function App() {
   const [interview, setInterview] = useState<Interview | null>(null);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [handoverDocument, setHandoverDocument] = useState<HandoverDocument | null>(null);
+  const [currentUserRole, setCurrentUserRole] = useState<'OWNER' | 'MEMBER' | 'VIEWER' | undefined>(undefined);
   const [markdownPreview, setMarkdownPreview] = useState<string>('');
   const [activeQuestionId, setActiveQuestionId] = useState<string | null>(null);
+  const [isReviewSubmitting, setIsReviewSubmitting] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewSuccess, setReviewSuccess] = useState<string | null>(null);
 
   const [isRunningPipeline, setIsRunningPipeline] = useState(false);
   const [pipelineMode, setPipelineMode] = useState<'ANALYZE' | 'DEMO' | null>(null);
@@ -118,11 +124,14 @@ export function App() {
       try {
         setError(null);
         const summary = await getHandoverSummary(authToken, projectId);
+        setCurrentUserRole(summary.currentUserRole);
         setKnowledgeGaps(summary.knowledgeGaps);
         setInterview(summary.interview);
         setTranscript(summary.transcript);
         setHandoverDocument(summary.handoverDocument);
         setMarkdownPreview(summary.markdownPreview);
+        setReviewError(null);
+        setReviewSuccess(null);
         const firstUnanswered = summary.interview?.questions.find((q) => !q.isAnswered) ?? null;
         setActiveQuestionId(firstUnanswered?.id ?? null);
       } catch (err) {
@@ -346,6 +355,54 @@ export function App() {
     }
   };
 
+  const handleSubmitForReview = async () => {
+    if (!user || !handoverDocument || isReviewSubmitting) return;
+    try {
+      setIsReviewSubmitting(true);
+      setReviewError(null);
+      setReviewSuccess(null);
+      const res = await submitDocumentForReview(token, handoverDocument.id, handoverDocument.updatedAt);
+      setHandoverDocument(res.handoverDocument);
+      setReviewSuccess('Handover document submitted for manager review.');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearLocalSession('Your session has expired. Please sign in again.');
+        return;
+      }
+      setReviewError(err instanceof Error ? err.message : 'Failed to submit document for review.');
+    } finally {
+      setIsReviewSubmitting(false);
+    }
+  };
+
+  const handleReviewDecision = async (decision: 'APPROVE' | 'REQUEST_CHANGES', feedback?: string) => {
+    if (!user || !handoverDocument || isReviewSubmitting) return;
+    try {
+      setIsReviewSubmitting(true);
+      setReviewError(null);
+      setReviewSuccess(null);
+      const res = await reviewHandoverDocument(token, handoverDocument.id, {
+        decision,
+        feedback,
+        expectedUpdatedAt: handoverDocument.updatedAt,
+      });
+      setHandoverDocument(res.handoverDocument);
+      setReviewSuccess(
+        decision === 'APPROVE'
+          ? 'Handover document approved.'
+          : 'Changes requested; document returned to draft.'
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearLocalSession('Your session has expired. Please sign in again.');
+        return;
+      }
+      setReviewError(err instanceof Error ? err.message : 'Failed to submit review decision.');
+    } finally {
+      setIsReviewSubmitting(false);
+    }
+  };
+
   // Metrics
   const totalQuestions = interview?.questions.length ?? 0;
   const answeredQuestions = interview?.questions.filter((q) => q.isAnswered).length ?? 0;
@@ -454,6 +511,14 @@ export function App() {
             transcript={transcript}
             knowledgeGaps={knowledgeGaps}
             documentStatus={handoverDocument?.status}
+            handoverDocument={handoverDocument}
+            currentUserRole={currentUserRole}
+            isReviewSubmitting={isReviewSubmitting}
+            reviewError={reviewError}
+            reviewSuccess={reviewSuccess}
+            onSubmitForReview={handleSubmitForReview}
+            onApproveDocument={(feedback) => handleReviewDecision('APPROVE', feedback)}
+            onRequestChanges={(feedback) => handleReviewDecision('REQUEST_CHANGES', feedback)}
           />
         </div>
       </main>

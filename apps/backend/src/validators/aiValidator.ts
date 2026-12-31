@@ -61,8 +61,42 @@ export const handoverSummarySchema = z.object({
   }),
 });
 
+/**
+ * Schema for POST /api/v1/ai/documents/:documentId/submit-review
+ */
+export const submitDocumentReviewSchema = z.object({
+  params: z.object({
+    documentId: z.string().min(1, 'Document ID is required'),
+  }),
+  body: z.object({
+    expectedUpdatedAt: z.string().datetime().optional(),
+  }).optional(),
+});
+
+/**
+ * Schema for POST /api/v1/ai/documents/:documentId/review
+ */
+export const reviewDocumentSchema = z.object({
+  params: z.object({
+    documentId: z.string().min(1, 'Document ID is required'),
+  }),
+  body: z.object({
+    decision: z.enum(['APPROVE', 'REQUEST_CHANGES']),
+    feedback: z.string().trim().max(5000).optional(),
+    expectedUpdatedAt: z.string().datetime().optional(),
+  }).refine(
+    (data) => data.decision !== 'REQUEST_CHANGES' || Boolean(data.feedback && data.feedback.trim().length > 0),
+    {
+      message: 'Feedback is required when requesting changes',
+      path: ['feedback'],
+    }
+  ),
+});
+
 // Type inference helpers
 export type StartHandoverInput = z.infer<typeof startHandoverSchema>['body'];
 export type SubmitAnswerParams = z.infer<typeof submitAnswerSchema>['params'];
 export type SubmitAnswerInput = z.infer<typeof submitAnswerSchema>['body'];
 export type HandoverSummaryParams = z.infer<typeof handoverSummarySchema>['params'];
+export type SubmitDocumentReviewInput = z.infer<typeof submitDocumentReviewSchema>['body'];
+export type ReviewDocumentInput = z.infer<typeof reviewDocumentSchema>['body'];

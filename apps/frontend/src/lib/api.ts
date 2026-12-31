@@ -158,3 +158,37 @@ export function getHandoverSummary(
     token
   );
 }
+
+export function submitDocumentForReview(
+  token: string | null | undefined,
+  documentId: string,
+  expectedUpdatedAt?: string
+): Promise<{ handoverDocument: NonNullable<HandoverSummaryResponse['handoverDocument']> }> {
+  return request(
+    `/api/v1/ai/documents/${encodeURIComponent(documentId)}/submit-review`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
+    }
+  );
+}
+
+export function reviewHandoverDocument(
+  token: string | null | undefined,
+  documentId: string,
+  input: {
+    decision: 'APPROVE' | 'REQUEST_CHANGES';
+    feedback?: string;
+    expectedUpdatedAt?: string;
+  }
+): Promise<{ handoverDocument: NonNullable<HandoverSummaryResponse['handoverDocument']> }> {
+  return request(
+    `/api/v1/ai/documents/${encodeURIComponent(documentId)}/review`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+}

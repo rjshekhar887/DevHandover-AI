@@ -8,6 +8,8 @@ import {
   startHandoverPipeline,
   submitInterviewAnswer,
   getHandoverSummary,
+  submitDocumentForReview,
+  reviewHandoverDocument,
 } from '../controllers/aiController';
 import { validate } from '../middleware/validation';
 import { requireAuth } from '../middleware/auth';
@@ -15,6 +17,8 @@ import {
   startHandoverSchema,
   submitAnswerSchema,
   handoverSummarySchema,
+  submitDocumentReviewSchema,
+  reviewDocumentSchema,
 } from '../validators/aiValidator';
 
 const router = Router();
@@ -52,6 +56,28 @@ router.get(
   '/projects/:projectId/summary',
   validate(handoverSummarySchema),
   getHandoverSummary
+);
+
+/**
+ * @route POST /api/v1/ai/documents/:documentId/submit-review
+ * @description Submit a DRAFT handover document for manager review
+ * @access Private (OWNER or MEMBER)
+ */
+router.post(
+  '/documents/:documentId/submit-review',
+  validate(submitDocumentReviewSchema),
+  submitDocumentForReview
+);
+
+/**
+ * @route POST /api/v1/ai/documents/:documentId/review
+ * @description Approve or request changes on an IN_REVIEW handover document
+ * @access Private (OWNER / workspace ADMIN only)
+ */
+router.post(
+  '/documents/:documentId/review',
+  validate(reviewDocumentSchema),
+  reviewHandoverDocument
 );
 
 export default router;

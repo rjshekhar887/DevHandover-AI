@@ -7,7 +7,7 @@ import { Request, Response } from 'express';
 import type { HandoverDocument, KnowledgeGap } from '@prisma/client';
 import { prisma } from '../prisma/client';
 import { asyncHandler } from '../middleware/errorHandler';
-import { BadRequestError, NotFoundError } from '../utils/errors';
+import { BadRequestError, ConflictError, NotFoundError } from '../utils/errors';
 import { requireProjectAccess } from '../services/projectAuthorization';
 import {
   answerInterviewQuestion,
@@ -20,7 +20,12 @@ import {
   type InterviewWithQuestions,
   type RepositoryContext,
 } from '../services/ai';
-import type { StartHandoverInput, SubmitAnswerInput } from '../validators/aiValidator';
+import type {
+  ReviewDocumentInput,
+  StartHandoverInput,
+  SubmitAnswerInput,
+  SubmitDocumentReviewInput,
+} from '../validators/aiValidator';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -294,7 +299,7 @@ export const getHandoverSummary = asyncHandler(async (req: Request, res: Respons
   const userId = req.user!.id;
   const { projectId } = req.params;
 
-  await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER', 'VIEWER']);
+  const access = await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER', 'VIEWER']);
 
   const [project, knowledgeGaps, latestInterview, handoverDocument] = await Promise.all([
     prisma.project.findUnique({
@@ -321,7 +326,11 @@ export const getHandoverSummary = asyncHandler(async (req: Request, res: Respons
     prisma.handoverDocument.findFirst({
       where: { projectId },
       orderBy: { updatedAt: 'desc' },
-      include: { evidence: true },
+      include: {
+        evidence: true,
+        approver: { select: { id: true, name: true, email: true } },
+        reviewer: { select: { id: true, name: true, email: true } },
+      },
     }),
   ]);
 
@@ -338,11 +347,146 @@ export const getHandoverSummary = asyncHandler(async (req: Request, res: Respons
     success: true,
     data: {
       project,
+      currentUserRole: access.role,
       knowledgeGaps,
       interview: latestInterview,
       transcript,
       handoverDocument,
       markdownPreview,
     },
+  });
+});
+
+const documentReviewInclude = {
+  evidence: true,
+  approver: { select: { id: true, name: true, email: true } },
+  reviewer: { select: { id: true, name: true, email: true } },
+};
+
+/**
+ * POST /api/v1/ai/documents/:documentId/submit-review
+ * Moves a DRAFT handover document to IN_REVIEW (allowed for project OWNER or MEMBER).
+ */
+export const submitDocumentForReview = asyncHandler(async (req: Request, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const { documentId } = req.params;
+  const { expectedUpdatedAt } = (req.body || {}) as NonNullable<SubmitDocumentReviewInput>;
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const existing = await tx.handoverDocument.findUnique({
+      where: { id: documentId },
+      select: { id: true, projectId: true, status: true, updatedAt: true },
+    });
+    if (!existing) {
+      throw new NotFoundError('HandoverDocument', documentId);
+    }
+
+    await requireProjectAccess(existing.projectId, userId, ['OWNER', 'MEMBER'], tx);
+
+    if (existing.status !== 'DRAFT') {
+      throw new ConflictError(`Only DRAFT documents can be submitted for review (current status: ${existing.status})`);
+    }
+    if (expectedUpdatedAt && existing.updatedAt.toISOString() !== new Date(expectedUpdatedAt).toISOString()) {
+      throw new ConflictError('Document was updated by someone else; refresh and try again');
+    }
+
+    const result = await tx.handoverDocument.updateMany({
+      where: {
+        id: documentId,
+        status: 'DRAFT',
+        updatedAt: existing.updatedAt,
+      },
+      data: {
+        status: 'IN_REVIEW',
+      },
+    });
+    if (result.count !== 1) {
+      throw new ConflictError('Document status changed concurrently; refresh and try again');
+    }
+
+    return tx.handoverDocument.findUniqueOrThrow({
+      where: { id: documentId },
+      include: documentReviewInclude,
+    });
+  });
+
+  res.json({
+    success: true,
+    data: { handoverDocument: updated },
+  });
+});
+
+/**
+ * POST /api/v1/ai/documents/:documentId/review
+ * Manager approval decision (OWNER role only: project owner or workspace OWNER/ADMIN).
+ * Valid transitions:
+ *   - IN_REVIEW -> APPROVED (decision: 'APPROVE')
+ *   - IN_REVIEW -> DRAFT    (decision: 'REQUEST_CHANGES', requires feedback)
+ */
+export const reviewHandoverDocument = asyncHandler(async (req: Request, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const { documentId } = req.params;
+  const { decision, feedback, expectedUpdatedAt } = req.body as ReviewDocumentInput;
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const existing = await tx.handoverDocument.findUnique({
+      where: { id: documentId },
+      select: { id: true, projectId: true, status: true, updatedAt: true },
+    });
+    if (!existing) {
+      throw new NotFoundError('HandoverDocument', documentId);
+    }
+
+    // Only managers (project OWNER or workspace OWNER/ADMIN) may approve or request changes.
+    await requireProjectAccess(existing.projectId, userId, ['OWNER'], tx);
+
+    if (existing.status !== 'IN_REVIEW') {
+      throw new ConflictError(`Only IN_REVIEW documents can be reviewed (current status: ${existing.status})`);
+    }
+    if (expectedUpdatedAt && existing.updatedAt.toISOString() !== new Date(expectedUpdatedAt).toISOString()) {
+      throw new ConflictError('Document was updated by someone else; refresh and try again');
+    }
+
+    const now = new Date();
+    const trimmedFeedback = feedback?.trim() || null;
+    const isApprove = decision === 'APPROVE';
+
+    const result = await tx.handoverDocument.updateMany({
+      where: {
+        id: documentId,
+        status: 'IN_REVIEW',
+        updatedAt: existing.updatedAt,
+      },
+      data: isApprove
+        ? {
+            status: 'APPROVED',
+            approvedBy: userId,
+            approvedAt: now,
+            reviewedBy: userId,
+            reviewedAt: now,
+            reviewFeedback: trimmedFeedback,
+          }
+        : {
+            status: 'DRAFT',
+            approvedBy: null,
+            approvedAt: null,
+            reviewedBy: userId,
+            reviewedAt: now,
+            reviewFeedback: trimmedFeedback,
+          },
+    });
+    if (result.count !== 1) {
+      throw new ConflictError('Document status changed concurrently; refresh and try again');
+    }
+
+    return tx.handoverDocument.findUniqueOrThrow({
+      where: { id: documentId },
+      include: documentReviewInclude,
+    });
+  });
+
+  res.json({
+    success: true,
+    data: { handoverDocument: updated },
   });
 });

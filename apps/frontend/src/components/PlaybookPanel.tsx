@@ -12,10 +12,12 @@ import {
 } from 'lucide-react';
 import {
   parseFilePaths,
+  type HandoverDocument,
   type KnowledgeGap,
   type TranscriptEntry,
 } from '../types/handover';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { ReviewPanel } from './ReviewPanel';
 
 interface PlaybookPanelProps {
   projectName: string;
@@ -23,6 +25,14 @@ interface PlaybookPanelProps {
   transcript: TranscriptEntry[];
   knowledgeGaps: KnowledgeGap[];
   documentStatus?: string;
+  handoverDocument?: HandoverDocument | null;
+  currentUserRole?: 'OWNER' | 'MEMBER' | 'VIEWER';
+  isReviewSubmitting?: boolean;
+  reviewError?: string | null;
+  reviewSuccess?: string | null;
+  onSubmitForReview?: () => Promise<void>;
+  onApproveDocument?: (feedback?: string) => Promise<void>;
+  onRequestChanges?: (feedback: string) => Promise<void>;
 }
 
 const QUESTION_TO_GAP_CATEGORIES: Record<string, string[]> = {
@@ -72,6 +82,14 @@ export function PlaybookPanel({
   transcript,
   knowledgeGaps,
   documentStatus,
+  handoverDocument = null,
+  currentUserRole,
+  isReviewSubmitting = false,
+  reviewError = null,
+  reviewSuccess = null,
+  onSubmitForReview,
+  onApproveDocument,
+  onRequestChanges,
 }: PlaybookPanelProps) {
   const [activeTab, setActiveTab] = useState<'document' | 'qa'>('document');
   const [copied, setCopied] = useState(false);
@@ -297,6 +315,19 @@ export function PlaybookPanel({
           </div>
         )}
       </div>
+
+      {onSubmitForReview && onApproveDocument && onRequestChanges && (
+        <ReviewPanel
+          handoverDocument={handoverDocument}
+          currentUserRole={currentUserRole}
+          isSubmitting={isReviewSubmitting}
+          error={reviewError}
+          successMessage={reviewSuccess}
+          onSubmitForReview={onSubmitForReview}
+          onApprove={onApproveDocument}
+          onRequestChanges={onRequestChanges}
+        />
+      )}
     </section>
   );
 }
