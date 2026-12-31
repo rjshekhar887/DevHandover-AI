@@ -8,6 +8,7 @@ import type { HandoverDocument, KnowledgeGap } from '@prisma/client';
 import { prisma } from '../prisma/client';
 import { asyncHandler } from '../middleware/errorHandler';
 import { BadRequestError, ConflictError, NotFoundError } from '../utils/errors';
+import { withConcurrencyLock } from '../utils/concurrency';
 import { requireProjectAccess } from '../services/projectAuthorization';
 import {
   answerInterviewQuestion,
@@ -96,7 +97,7 @@ async function upsertHandoverDraft(
   authorId: string,
   interview: InterviewWithQuestions
 ): Promise<HandoverDocument> {
-  const [project, gaps, existingDraft] = await Promise.all([
+  const [project, gaps, existingDoc] = await Promise.all([
     prisma.project.findUnique({
       where: { id: projectId },
       select: { name: true, description: true },
@@ -106,7 +107,7 @@ async function upsertHandoverDraft(
       orderBy: { createdAt: 'asc' },
     }),
     prisma.handoverDocument.findFirst({
-      where: { projectId, status: 'DRAFT' },
+      where: { projectId },
       orderBy: { updatedAt: 'desc' },
     }),
   ]);
@@ -129,13 +130,21 @@ async function upsertHandoverDraft(
     updatedAt: new Date().toISOString(),
   });
 
-  if (existingDraft) {
+  if (existingDoc) {
+    // Atomically reset approval/review metadata whenever handover content changes
+    // so edited or regenerated content can never stay marked APPROVED or IN_REVIEW.
     return prisma.handoverDocument.update({
-      where: { id: existingDraft.id },
+      where: { id: existingDoc.id },
       data: {
         content,
         markdown,
         generatedBy: 'AI_ASSISTED',
+        status: 'DRAFT',
+        approvedBy: null,
+        approvedAt: null,
+        reviewedBy: null,
+        reviewedAt: null,
+        reviewFeedback: null,
       },
     });
   }
@@ -176,63 +185,71 @@ export const startHandoverPipeline = asyncHandler(async (req: Request, res: Resp
     interviewType,
   } = req.body as StartHandoverInput;
 
-  // 1. Context ingestion
-  let context: RepositoryContext;
-  if (useMock) {
-    await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER']);
-    context = buildMockContext(projectId);
-  } else if (repoOwner && repoName) {
-    context = await getDemoContext({
-      projectId,
-      userId,
-      owner: repoOwner,
-      repo: repoName,
-      branch,
-      maxFiles,
-      persist: true,
-    });
-  } else {
-    try {
-      context = await loadProjectContext(projectId, userId);
-    } catch (error) {
-      if (error instanceof NotFoundError || error instanceof BadRequestError) {
-        throw new BadRequestError(
-          'No ingested repository context found for this project. Provide repoOwner and repoName, ingest a repository first, or set useMock: true.'
-        );
+  const payload = await withConcurrencyLock(
+    `handover:${projectId}`,
+    'A handover pipeline is already running for this project. Please wait for it to finish.',
+    async () => {
+      // 1. Context ingestion
+      let context: RepositoryContext;
+      if (useMock) {
+        await requireProjectAccess(projectId, userId, ['OWNER', 'MEMBER']);
+        context = buildMockContext(projectId);
+      } else if (repoOwner && repoName) {
+        context = await getDemoContext({
+          projectId,
+          userId,
+          owner: repoOwner,
+          repo: repoName,
+          branch,
+          maxFiles,
+          persist: true,
+        });
+      } else {
+        try {
+          context = await loadProjectContext(projectId, userId);
+        } catch (error) {
+          if (error instanceof NotFoundError || error instanceof BadRequestError) {
+            throw new BadRequestError(
+              'No ingested repository context found for this project. Provide repoOwner and repoName, ingest a repository first, or set useMock: true.'
+            );
+          }
+          throw error;
+        }
       }
-      throw error;
+
+      // 2. Knowledge gap detection
+      const gapResult = await detectKnowledgeGaps(context, userId, {
+        replaceExisting: replaceExistingGaps,
+        heuristicsOnly,
+      });
+
+      // 3. Initial interview question generation
+      const interview = await generateInitialInterview({
+        projectId,
+        requestedById: userId,
+        maxQuestions,
+        type: interviewType,
+      });
+
+      return {
+        projectId,
+        context: {
+          source: context.source,
+          repository: context.repository,
+          fileCount: context.files.length,
+          totalPaths: context.allPaths.length,
+          ingestedAt: context.ingestedAt,
+        },
+        gapDetectionMode: gapResult.mode,
+        knowledgeGaps: gapResult.gaps,
+        interview,
+      };
     }
-  }
-
-  // 2. Knowledge gap detection
-  const gapResult = await detectKnowledgeGaps(context, userId, {
-    replaceExisting: replaceExistingGaps,
-    heuristicsOnly,
-  });
-
-  // 3. Initial interview question generation
-  const interview = await generateInitialInterview({
-    projectId,
-    requestedById: userId,
-    maxQuestions,
-    type: interviewType,
-  });
+  );
 
   res.status(201).json({
     success: true,
-    data: {
-      projectId,
-      context: {
-        source: context.source,
-        repository: context.repository,
-        fileCount: context.files.length,
-        totalPaths: context.allPaths.length,
-        ingestedAt: context.ingestedAt,
-      },
-      gapDetectionMode: gapResult.mode,
-      knowledgeGaps: gapResult.gaps,
-      interview,
-    },
+    data: payload,
   });
 });
 

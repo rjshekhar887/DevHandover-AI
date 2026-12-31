@@ -10,6 +10,7 @@ import morgan from 'morgan';
 import { config, isDevelopment } from './config';
 import { logger, logHttp } from './utils/logger';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
+import { apiRateLimiter } from './middleware/rateLimit';
 import { getAllowedCorsOrigins } from './utils/cookies';
 import healthRoutes from './routes/healthRoutes';
 import projectRoutes from './routes/projectRoutes';
@@ -19,8 +20,8 @@ import aiRoutes from './routes/aiRoutes';
 
 const app = express();
 
-// Trust proxy for correct IP detection behind reverse proxies
-app.set('trust proxy', 1);
+// Trust proxy hop count safely (configurable for Render / reverse proxies)
+app.set('trust proxy', config.TRUST_PROXY);
 
 // Security middleware
 app.use(helmet({
@@ -37,9 +38,9 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization'],
 }));
 
-// Body parsing middleware
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+// Bounded body parsing middleware
+app.use(express.json({ limit: config.REQUEST_BODY_LIMIT }));
+app.use(express.urlencoded({ extended: true, limit: config.REQUEST_BODY_LIMIT }));
 
 // HTTP request logging
 app.use(morgan(
@@ -56,7 +57,8 @@ const apiPrefix = config.API_PREFIX;
 // Health routes (no version prefix for monitoring)
 app.use('/', healthRoutes);
 
-// API routes
+// API routes with general rate limiting
+app.use(apiPrefix, apiRateLimiter);
 app.use(`${apiPrefix}/auth`, authRoutes);
 app.use(`${apiPrefix}/projects`, projectRoutes);
 app.use(`${apiPrefix}/github`, githubRoutes);

@@ -7,7 +7,8 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { prisma } from '../prisma/client';
 import { logger } from '../utils/logger';
 import { fetchRepositoryTree, fetchFileContent, GitHubTreeItem, GitHubFileContent } from './githubService';
-import { BadRequestError, NotFoundError, ServiceUnavailableError } from '../utils/errors';
+import { BadRequestError, ConflictError, NotFoundError, ServiceUnavailableError } from '../utils/errors';
+import { isProduction } from '../config';
 import { projectAccessWhere } from './projectAuthorization';
 
 type IngestionClient = PrismaClient | Prisma.TransactionClient;
@@ -301,6 +302,18 @@ export async function startRepositoryIngestion(
   repo: string,
   branch: string
 ) {
+  // Prevent duplicate concurrent ingestion jobs for the same repository.
+  const activeIngestion = await prisma.repositoryIngestion.findFirst({
+    where: {
+      repositoryId,
+      status: { in: ['PENDING', 'PROCESSING'] },
+    },
+    select: { id: true },
+  });
+  if (activeIngestion) {
+    throw new ConflictError('An ingestion is already in progress for this repository');
+  }
+
   // Create ingestion record
   const ingestion = await prisma.repositoryIngestion.create({
     data: {
@@ -343,8 +356,16 @@ async function processIngestion(
       .filter(item => isTextFile(item.path))
       .filter(item => (item.size || 0) <= MAX_FILE_SIZE);
 
-    // Limit file count
-    const filesToProcess = relevantFiles.slice(0, MAX_FILE_COUNT);
+    // Enforce MAX_TOTAL_SIZE budget across selected files.
+    const filesToProcess: GitHubTreeItem[] = [];
+    let accumulatedSize = 0;
+    for (const item of relevantFiles) {
+      if (filesToProcess.length >= MAX_FILE_COUNT) break;
+      const itemSize = item.size || 0;
+      if (accumulatedSize + itemSize > MAX_TOTAL_SIZE) continue;
+      filesToProcess.push(item);
+      accumulatedSize += itemSize;
+    }
 
     // Update ingestion with totals
     await prisma.repositoryIngestion.update({
@@ -445,7 +466,11 @@ async function processIngestion(
       data: {
         status: 'FAILED',
         error: error instanceof Error ? error.message : 'Unknown error',
-        errorDetails: JSON.stringify({ stack: error instanceof Error ? error.stack : undefined }),
+        errorDetails: JSON.stringify(
+          isProduction
+            ? { errorType: error instanceof Error ? error.name : 'UnknownError' }
+            : { errorType: error instanceof Error ? error.name : 'UnknownError', stack: error instanceof Error ? error.stack : undefined }
+        ),
         completedAt: new Date(),
       },
     });

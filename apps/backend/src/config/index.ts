@@ -28,6 +28,18 @@ export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   PORT: z.coerce.number().default(3000),
   API_PREFIX: z.string().default('/api/v1'),
+  TRUST_PROXY: z.coerce.number().int().min(0).max(10).default(1),
+  REQUEST_BODY_LIMIT: z.string().default('1mb'),
+
+  // Rate limiting
+  RATE_LIMIT_ENABLED: envBoolean(true),
+  AUTH_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
+  API_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(200),
+  EXPENSIVE_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(15),
+
+  // External request timeouts (ms)
+  GITHUB_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
+  LLM_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(45_000),
 
   // Database
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),

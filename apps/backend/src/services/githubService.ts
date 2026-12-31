@@ -8,6 +8,7 @@ import { prisma } from '../prisma/client';
 import { logger } from '../utils/logger';
 import { UnauthorizedError, BadRequestError, ConflictError, ServiceUnavailableError, InternalServerError } from '../utils/errors';
 import { encryptOAuthToken, decryptOAuthToken } from '../utils/tokenEncryption';
+import { fetchWithTimeoutAndRetry } from '../utils/http';
 
 // Types
 export interface GitHubTokenResponse {
@@ -524,9 +525,11 @@ export async function fetchRepository(
   owner: string,
   repo: string
 ): Promise<GitHubRepository> {
-  const response = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
-    headers: buildGitHubHeaders(accessToken),
-  });
+  const response = await fetchWithTimeoutAndRetry(
+    `https://api.github.com/repos/${owner}/${repo}`,
+    { headers: buildGitHubHeaders(accessToken) },
+    { timeoutMs: config.GITHUB_REQUEST_TIMEOUT_MS, retries: 2 }
+  );
 
   if (!response.ok) {
     if (response.status === 404) {
@@ -560,11 +563,10 @@ export async function fetchRepositoryTree(
   const params = new URLSearchParams();
   if (recursive) params.append('recursive', '1');
 
-  const response = await fetch(
+  const response = await fetchWithTimeoutAndRetry(
     `https://api.github.com/repos/${owner}/${repo}/git/trees/${branch}?${params}`,
-    {
-      headers: buildGitHubHeaders(accessToken),
-    }
+    { headers: buildGitHubHeaders(accessToken) },
+    { timeoutMs: config.GITHUB_REQUEST_TIMEOUT_MS, retries: 2 }
   );
 
   if (!response.ok) {
@@ -597,11 +599,10 @@ export async function fetchFileContent(
   branch: string = 'main'
 ): Promise<GitHubFileContent> {
   const encodedPath = path.split('/').map(encodeURIComponent).join('/');
-  const response = await fetch(
+  const response = await fetchWithTimeoutAndRetry(
     `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`,
-    {
-      headers: buildGitHubHeaders(accessToken),
-    }
+    { headers: buildGitHubHeaders(accessToken) },
+    { timeoutMs: config.GITHUB_REQUEST_TIMEOUT_MS, retries: 2 }
   );
 
   if (!response.ok) {

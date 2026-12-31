@@ -370,4 +370,53 @@ describePg('PostgreSQL integration: tenant isolation, constraints, OAuth state &
       })
     ).rejects.toMatchObject({ code: 'P2002' });
   });
+
+  it('safely cleans up expired OAuth states and expired revocations while retaining active ones', async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const now = new Date();
+    const user = await prisma.user.create({
+      data: { email: `pg-clean-${suffix}@example.test`, name: 'Cleanup User' },
+    });
+
+    const expiredOAuth = await prisma.oAuthState.create({
+      data: {
+        stateHash: createHash('sha256').update(`exp-oauth-${suffix}`).digest('hex'),
+        intent: 'LOGIN',
+        browserBinding: 'b'.repeat(43),
+        expiresAt: new Date(now.getTime() - 60_000),
+      },
+    });
+    const activeOAuth = await prisma.oAuthState.create({
+      data: {
+        stateHash: createHash('sha256').update(`act-oauth-${suffix}`).digest('hex'),
+        intent: 'LOGIN',
+        browserBinding: 'b'.repeat(43),
+        expiresAt: new Date(now.getTime() + 600_000),
+      },
+    });
+    const expiredRev = await prisma.revokedSession.create({
+      data: {
+        tokenHash: createHash('sha256').update(`exp-rev-${suffix}`).digest('hex'),
+        userId: user.id,
+        expiresAt: new Date(now.getTime() - 60_000),
+      },
+    });
+    const activeRev = await prisma.revokedSession.create({
+      data: {
+        tokenHash: createHash('sha256').update(`act-rev-${suffix}`).digest('hex'),
+        userId: user.id,
+        expiresAt: new Date(now.getTime() + 600_000),
+      },
+    });
+
+    await Promise.all([
+      prisma.oAuthState.deleteMany({ where: { expiresAt: { lt: now } } }),
+      prisma.revokedSession.deleteMany({ where: { expiresAt: { lt: now } } }),
+    ]);
+
+    expect(await prisma.oAuthState.findUnique({ where: { id: expiredOAuth.id } })).toBeNull();
+    expect(await prisma.oAuthState.findUnique({ where: { id: activeOAuth.id } })).not.toBeNull();
+    expect(await prisma.revokedSession.findUnique({ where: { id: expiredRev.id } })).toBeNull();
+    expect(await prisma.revokedSession.findUnique({ where: { id: activeRev.id } })).not.toBeNull();
+  });
 });

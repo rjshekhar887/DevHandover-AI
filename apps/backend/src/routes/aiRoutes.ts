@@ -13,6 +13,7 @@ import {
 } from '../controllers/aiController';
 import { validate } from '../middleware/validation';
 import { requireAuth } from '../middleware/auth';
+import { expensiveRateLimiter } from '../middleware/rateLimit';
 import {
   startHandoverSchema,
   submitAnswerSchema,
@@ -32,6 +33,7 @@ router.use(requireAuth);
  */
 router.post(
   '/handover/start',
+  expensiveRateLimiter,
   validate(startHandoverSchema),
   startHandoverPipeline
 );
