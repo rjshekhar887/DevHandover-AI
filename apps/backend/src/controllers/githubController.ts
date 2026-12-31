@@ -6,10 +6,11 @@
 import { Request, Response } from 'express';
 import { timingSafeEqual } from 'node:crypto';
 import { config, isProduction } from '../config';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma/client';
 import { logger } from '../utils/logger';
 import { asyncHandler } from '../middleware/errorHandler';
-import { UnauthorizedError, BadRequestError, InternalServerError, NotFoundError } from '../utils/errors';
+import { UnauthorizedError, BadRequestError, ConflictError, InternalServerError, NotFoundError } from '../utils/errors';
 import { projectAccessWhere, requireProjectAccess } from '../services/projectAuthorization';
 import { oauthCallbackSchema } from '../validators/githubValidator';
 import {
@@ -277,47 +278,47 @@ export const listRepositories = asyncHandler(async (req: Request, res: Response)
     type: (type as any) || 'owner',
   });
 
-  // Store/update repositories in database
+  // Store/update repositories only when owned by this connection (never hijack another user's/project's repo)
   for (const repo of result.repositories) {
-    await prisma.repository.upsert({
-      where: { githubId: repo.id.toString() },
-      update: {
-        name: repo.name,
-        fullName: repo.full_name,
-        url: repo.html_url,
-        cloneUrl: repo.clone_url,
-        defaultBranch: repo.default_branch,
-        language: repo.language,
-        description: repo.description,
-        isPrivate: repo.private,
-        isFork: repo.fork,
-        size: repo.size,
-        stargazersCount: repo.stargazers_count,
-        forksCount: repo.forks_count,
-        openIssuesCount: repo.open_issues_count,
-        pushedAt: repo.pushed_at ? new Date(repo.pushed_at) : null,
-        githubCreatedAt: new Date(repo.created_at),
-        githubUpdatedAt: new Date(repo.updated_at),
-        githubConnectionId: connection.id,
-      },
-      create: {
-        githubId: repo.id.toString(),
-        name: repo.name,
-        fullName: repo.full_name,
-        url: repo.html_url,
-        cloneUrl: repo.clone_url,
-        defaultBranch: repo.default_branch,
-        language: repo.language,
-        description: repo.description,
-        isPrivate: repo.private,
-        isFork: repo.fork,
-        size: repo.size,
-        stargazersCount: repo.stargazers_count,
-        forksCount: repo.forks_count,
-        openIssuesCount: repo.open_issues_count,
-        pushedAt: repo.pushed_at ? new Date(repo.pushed_at) : null,
-        githubCreatedAt: new Date(repo.created_at),
-        githubUpdatedAt: new Date(repo.updated_at),
+    const githubId = repo.id.toString();
+    const existing = await prisma.repository.findUnique({
+      where: { githubId },
+      select: { id: true, githubConnectionId: true, projectId: true },
+    });
+
+    const repoData = {
+      name: repo.name,
+      fullName: repo.full_name,
+      url: repo.html_url,
+      cloneUrl: repo.clone_url,
+      defaultBranch: repo.default_branch,
+      language: repo.language,
+      description: repo.description,
+      isPrivate: repo.private,
+      isFork: repo.fork,
+      size: repo.size,
+      stargazersCount: repo.stargazers_count,
+      forksCount: repo.forks_count,
+      openIssuesCount: repo.open_issues_count,
+      pushedAt: repo.pushed_at ? new Date(repo.pushed_at) : null,
+      githubCreatedAt: new Date(repo.created_at),
+      githubUpdatedAt: new Date(repo.updated_at),
+    };
+
+    if (existing) {
+      if (existing.githubConnectionId === connection.id) {
+        await prisma.repository.updateMany({
+          where: { id: existing.id, githubConnectionId: connection.id },
+          data: repoData,
+        });
+      }
+      continue;
+    }
+
+    await prisma.repository.create({
+      data: {
+        githubId,
+        ...repoData,
         githubConnectionId: connection.id,
       },
     });
@@ -369,49 +370,72 @@ export const getRepository = asyncHandler(async (req: Request, res: Response): P
 
   const githubRepo = await fetchRepository(accessToken, owner, repo);
 
-  // Store/update in database
-  const repository = await prisma.repository.upsert({
-    where: { githubId: githubRepo.id.toString() },
-    update: {
-      name: githubRepo.name,
-      fullName: githubRepo.full_name,
-      url: githubRepo.html_url,
-      cloneUrl: githubRepo.clone_url,
-      defaultBranch: githubRepo.default_branch,
-      language: githubRepo.language,
-      description: githubRepo.description,
-      isPrivate: githubRepo.private,
-      isFork: githubRepo.fork,
-      size: githubRepo.size,
-      stargazersCount: githubRepo.stargazers_count,
-      forksCount: githubRepo.forks_count,
-      openIssuesCount: githubRepo.open_issues_count,
-      pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
-      githubCreatedAt: new Date(githubRepo.created_at),
-      githubUpdatedAt: new Date(githubRepo.updated_at),
-      githubConnectionId: connection.id,
-    },
-    create: {
-      githubId: githubRepo.id.toString(),
-      name: githubRepo.name,
-      fullName: githubRepo.full_name,
-      url: githubRepo.html_url,
-      cloneUrl: githubRepo.clone_url,
-      defaultBranch: githubRepo.default_branch,
-      language: githubRepo.language,
-      description: githubRepo.description,
-      isPrivate: githubRepo.private,
-      isFork: githubRepo.fork,
-      size: githubRepo.size,
-      stargazersCount: githubRepo.stargazers_count,
-      forksCount: githubRepo.forks_count,
-      openIssuesCount: githubRepo.open_issues_count,
-      pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
-      githubCreatedAt: new Date(githubRepo.created_at),
-      githubUpdatedAt: new Date(githubRepo.updated_at),
-      githubConnectionId: connection.id,
-    },
+  // Store/update in database only if not already owned by another connection or project
+  const githubId = githubRepo.id.toString();
+  const repoData = {
+    name: githubRepo.name,
+    fullName: githubRepo.full_name,
+    url: githubRepo.html_url,
+    cloneUrl: githubRepo.clone_url,
+    defaultBranch: githubRepo.default_branch,
+    language: githubRepo.language,
+    description: githubRepo.description,
+    isPrivate: githubRepo.private,
+    isFork: githubRepo.fork,
+    size: githubRepo.size,
+    stargazersCount: githubRepo.stargazers_count,
+    forksCount: githubRepo.forks_count,
+    openIssuesCount: githubRepo.open_issues_count,
+    pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
+    githubCreatedAt: new Date(githubRepo.created_at),
+    githubUpdatedAt: new Date(githubRepo.updated_at),
+  };
+
+  const existing = await prisma.repository.findUnique({
+    where: { githubId },
+    select: { id: true, githubConnectionId: true, projectId: true },
   });
+
+  if (existing && existing.githubConnectionId !== connection.id) {
+    // Do not reassign or expose another user's repository record.
+    res.json({
+      success: true,
+      data: {
+        id: githubId,
+        githubId,
+        name: githubRepo.name,
+        fullName: githubRepo.full_name,
+        url: githubRepo.html_url,
+        cloneUrl: githubRepo.clone_url,
+        defaultBranch: githubRepo.default_branch,
+        language: githubRepo.language,
+        description: githubRepo.description,
+        isPrivate: githubRepo.private,
+        isFork: githubRepo.fork,
+        size: githubRepo.size,
+        stargazersCount: githubRepo.stargazers_count,
+        forksCount: githubRepo.forks_count,
+        openIssuesCount: githubRepo.open_issues_count,
+        pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
+        githubCreatedAt: new Date(githubRepo.created_at),
+        githubUpdatedAt: new Date(githubRepo.updated_at),
+      },
+    });
+    return;
+  }
+
+  const repository = existing
+    ? await prisma.repository.update({
+        where: { id: existing.id },
+        data: repoData,
+      })
+    : await prisma.repository.create({
+        data: {
+          githubId,
+          ...repoData,
+          githubConnectionId: connection.id,
+        },
+      });
 
   res.json({
     success: true,
@@ -505,30 +529,44 @@ export const startIngestion = asyncHandler(async (req: Request, res: Response): 
   });
 
   if (!repository) {
-    // Fetch from GitHub and create
+    // Fetch from GitHub and create, rejecting if another connection or project already owns it.
     const githubRepo = await fetchRepository(accessToken, owner, repo);
-    repository = await prisma.repository.create({
-      data: {
-        githubId: githubRepo.id.toString(),
-        name: githubRepo.name,
-        fullName: githubRepo.full_name,
-        url: githubRepo.html_url,
-        cloneUrl: githubRepo.clone_url,
-        defaultBranch: githubRepo.default_branch,
-        language: githubRepo.language,
-        description: githubRepo.description,
-        isPrivate: githubRepo.private,
-        isFork: githubRepo.fork,
-        size: githubRepo.size,
-        stargazersCount: githubRepo.stargazers_count,
-        forksCount: githubRepo.forks_count,
-        openIssuesCount: githubRepo.open_issues_count,
-        pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
-        githubCreatedAt: new Date(githubRepo.created_at),
-        githubUpdatedAt: new Date(githubRepo.updated_at),
-        githubConnectionId: connection.id,
-      },
+    const existing = await prisma.repository.findUnique({
+      where: { githubId: githubRepo.id.toString() },
+      select: { id: true, githubConnectionId: true, projectId: true },
     });
+    if (existing) {
+      throw new ConflictError('Repository is already registered to another account or project');
+    }
+    try {
+      repository = await prisma.repository.create({
+        data: {
+          githubId: githubRepo.id.toString(),
+          name: githubRepo.name,
+          fullName: githubRepo.full_name,
+          url: githubRepo.html_url,
+          cloneUrl: githubRepo.clone_url,
+          defaultBranch: githubRepo.default_branch,
+          language: githubRepo.language,
+          description: githubRepo.description,
+          isPrivate: githubRepo.private,
+          isFork: githubRepo.fork,
+          size: githubRepo.size,
+          stargazersCount: githubRepo.stargazers_count,
+          forksCount: githubRepo.forks_count,
+          openIssuesCount: githubRepo.open_issues_count,
+          pushedAt: githubRepo.pushed_at ? new Date(githubRepo.pushed_at) : null,
+          githubCreatedAt: new Date(githubRepo.created_at),
+          githubUpdatedAt: new Date(githubRepo.updated_at),
+          githubConnectionId: connection.id,
+        },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictError('Repository is already registered to another account or project');
+      }
+      throw error;
+    }
   }
 
   const repositoryRecord = repository;

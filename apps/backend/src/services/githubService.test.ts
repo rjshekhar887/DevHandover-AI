@@ -142,14 +142,14 @@ describe('GitHub Service', () => {
       expect(prismaMock.user.update).not.toHaveBeenCalled();
     });
 
-    it('resolves the stored token, falls back to GITHUB_PAT, and fails when neither exists', () => {
+    it('resolves only the stored token and never falls back to GITHUB_PAT', () => {
       expect(resolveGitHubToken('stored-token')).toBe('stored-token');
 
       try {
         configMock.GITHUB_PAT = 'env-pat';
-        expect(resolveGitHubToken(null)).toBe('env-pat');
-        configMock.GITHUB_PAT = undefined;
+        expect(() => resolveGitHubToken(null)).toThrow('No GitHub token available');
         expect(() => resolveGitHubToken('')).toThrow('No GitHub token available');
+        expect(() => resolveGitHubToken('   ')).toThrow('No GitHub token available');
       } finally {
         configMock.GITHUB_PAT = undefined;
       }

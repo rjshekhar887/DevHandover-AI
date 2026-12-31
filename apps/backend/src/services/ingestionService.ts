@@ -312,7 +312,11 @@ export async function startRepositoryIngestion(
 
   // Start ingestion asynchronously
   processIngestion(ingestion.id, accessToken, owner, repo, branch).catch(error => {
-    logger.error('Ingestion failed', { ingestionId: ingestion.id, error });
+    logger.error('Ingestion failed', {
+      ingestionId: ingestion.id,
+      errorType: error instanceof Error ? error.name : 'UnknownError',
+      message: error instanceof Error ? error.message : 'Unknown error',
+    });
   });
 
   return ingestion;
@@ -430,7 +434,11 @@ async function processIngestion(
 
     logger.info('Ingestion completed', { ingestionId, processedFiles });
   } catch (error) {
-    logger.error('Ingestion failed', { ingestionId, error });
+    logger.error('Ingestion failed', {
+      ingestionId,
+      errorType: error instanceof Error ? error.name : 'UnknownError',
+      message: error instanceof Error ? error.message : 'Unknown error',
+    });
 
     await prisma.repositoryIngestion.update({
       where: { id: ingestionId },

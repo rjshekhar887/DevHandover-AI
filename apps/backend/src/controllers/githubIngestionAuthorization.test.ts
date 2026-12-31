@@ -14,6 +14,7 @@ const { prismaMock, githubServiceMock, ingestionServiceMock } = vi.hoisted(() =>
     },
     repository: {
       findFirst: vi.fn(),
+      findUnique: vi.fn(),
       create: vi.fn(),
       updateMany: vi.fn(),
     },
@@ -215,6 +216,41 @@ describe('GitHub ingestion project authorization', () => {
     expect(response.status).toBe(500);
     expect(body).not.toContain('test-token');
     expect(githubServiceMock.fetchRepository).not.toHaveBeenCalled();
+    expect(ingestionServiceMock.startRepositoryIngestion).not.toHaveBeenCalled();
+  });
+
+  it('rejects ingestion with 409 when repository is already registered to another connection or project', async () => {
+    prismaMock.repository.findFirst.mockReset().mockResolvedValueOnce(null);
+    githubServiceMock.fetchRepository.mockResolvedValueOnce({
+      id: 999,
+      name: 'project',
+      full_name: 'acme/project',
+      html_url: 'https://github.com/acme/project',
+      clone_url: 'https://github.com/acme/project.git',
+      default_branch: 'main',
+      language: 'TypeScript',
+      description: null,
+      private: false,
+      fork: false,
+      size: 10,
+      stargazers_count: 0,
+      forks_count: 0,
+      open_issues_count: 0,
+      pushed_at: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    });
+    prismaMock.repository.findUnique.mockResolvedValueOnce({
+      id: 'existing-other-user-repo',
+      githubConnectionId: 'connection-b',
+      projectId: PROJECT_B,
+    });
+
+    const response = await request(PROJECT_A);
+
+    expect(response.status).toBe(409);
+    expect(prismaMock.repository.create).not.toHaveBeenCalled();
+    expect(prismaMock.repository.updateMany).not.toHaveBeenCalled();
     expect(ingestionServiceMock.startRepositoryIngestion).not.toHaveBeenCalled();
   });
 });

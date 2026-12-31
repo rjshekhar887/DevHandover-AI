@@ -11,7 +11,10 @@ const { githubServiceMock, prismaMock } = vi.hoisted(() => ({
   },
   prismaMock: {
     repository: {
-      upsert: vi.fn(),
+      findUnique: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn(),
     },
   },
 }));
@@ -124,7 +127,7 @@ describe('GitHub token read controllers', () => {
       size: 18,
       sha: 'file-sha',
     });
-    prismaMock.repository.upsert.mockResolvedValue({
+    const repoRecord = {
       id: 'repository-1',
       githubId: '123',
       name: 'repo',
@@ -145,7 +148,11 @@ describe('GitHub token read controllers', () => {
       githubUpdatedAt: new Date('2026-01-01T00:00:00Z'),
       createdAt: new Date('2026-01-01T00:00:00Z'),
       updatedAt: new Date('2026-01-01T00:00:00Z'),
-    });
+    };
+    prismaMock.repository.findUnique.mockResolvedValue(null);
+    prismaMock.repository.create.mockResolvedValue(repoRecord);
+    prismaMock.repository.update.mockResolvedValue(repoRecord);
+    prismaMock.repository.updateMany.mockResolvedValue({ count: 1 });
   });
 
   it('resolves repository-listing tokens for the authenticated user without returning them', async () => {
@@ -201,5 +208,59 @@ describe('GitHub token read controllers', () => {
       .rejects.toThrow('No GitHub token available');
 
     expect(githubServiceMock.fetchRepository).not.toHaveBeenCalled();
+  });
+
+  it('does not overwrite another user repository record on getRepository', async () => {
+    prismaMock.repository.findUnique.mockResolvedValue({
+      id: 'foreign-repo-id',
+      githubConnectionId: 'connection-other-user',
+      projectId: 'project-other-user',
+    });
+
+    const response = await invoke(getRepository, { owner: 'owner', repo: 'repo' }) as {
+      data: { id: string; githubId: string };
+    };
+
+    expect(response.data.id).toBe('123');
+    expect(response.data.githubId).toBe('123');
+    expect(prismaMock.repository.update).not.toHaveBeenCalled();
+    expect(prismaMock.repository.create).not.toHaveBeenCalled();
+  });
+
+  it('does not overwrite another user repository record on listRepositories', async () => {
+    githubServiceMock.fetchUserRepositories.mockResolvedValue({
+      repositories: [
+        {
+          id: 123,
+          name: 'repo',
+          full_name: 'owner/repo',
+          html_url: 'https://github.com/owner/repo',
+          clone_url: 'https://github.com/owner/repo.git',
+          default_branch: 'main',
+          language: 'TypeScript',
+          description: null,
+          private: false,
+          fork: false,
+          size: 10,
+          stargazers_count: 0,
+          forks_count: 0,
+          open_issues_count: 0,
+          pushed_at: null,
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z',
+        },
+      ],
+      hasNextPage: false,
+    });
+    prismaMock.repository.findUnique.mockResolvedValue({
+      id: 'foreign-repo-id',
+      githubConnectionId: 'connection-other-user',
+      projectId: 'project-other-user',
+    });
+
+    await invoke(listRepositories);
+
+    expect(prismaMock.repository.updateMany).not.toHaveBeenCalled();
+    expect(prismaMock.repository.create).not.toHaveBeenCalled();
   });
 });

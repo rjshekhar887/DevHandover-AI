@@ -173,8 +173,7 @@ export async function fetchGitHubEmails(accessToken: string): Promise<Array<{ em
 /**
  * Store or update GitHub connection for a user.
  *
- * Hackathon MVP: tokens are stored as-is (no envelope encryption). For demos,
- * prefer the single `GITHUB_PAT` from `.env` instead of persisting OAuth tokens.
+ * Note: envelope encryption for stored OAuth access tokens is deferred to Phase 2.
  */
 export async function upsertGitHubConnection(
   userId: string,
@@ -258,26 +257,15 @@ export async function deleteGitHubConnection(userId: string): Promise<void> {
 }
 
 /**
- * Resolve the GitHub access token to use for API calls.
- * Uses the stored connection token when present, otherwise falls back to the
- * single `GITHUB_PAT` configured in `.env` (hackathon demo mode).
+ * Resolve the GitHub access token to use for authenticated user API calls.
+ * Never falls back to a shared server-side GITHUB_PAT.
  */
 export function resolveGitHubToken(storedToken?: string | null): string {
-  const token = storedToken || config.GITHUB_PAT;
+  const token = storedToken?.trim();
   if (!token) {
-    throw new UnauthorizedError('No GitHub token available. Connect GitHub or set GITHUB_PAT in .env');
+    throw new UnauthorizedError('No GitHub token available. Connect your GitHub account.');
   }
   return token;
-}
-
-/**
- * Get the demo Personal Access Token from `.env`.
- */
-export function getDemoGitHubToken(): string {
-  if (!config.GITHUB_PAT) {
-    throw new ServiceUnavailableError('GITHUB_PAT is not configured. Add a Personal Access Token to .env');
-  }
-  return config.GITHUB_PAT;
 }
 
 /**

@@ -81,7 +81,7 @@ export interface HandoverDocument {
 export interface StartHandoverResponse {
   projectId: string;
   context: {
-    source: 'GITHUB_PAT' | 'GITHUB_PUBLIC' | 'DATABASE' | 'MOCK';
+    source: 'GITHUB_OAUTH' | 'GITHUB_PAT' | 'GITHUB_PUBLIC' | 'DATABASE' | 'MOCK';
     repository: {
       fullName: string;
       defaultBranch: string;

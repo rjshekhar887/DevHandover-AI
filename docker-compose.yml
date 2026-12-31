@@ -13,9 +13,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in your environment}
       JWT_EXPIRES_IN: 7d
       LOG_LEVEL: info
-      DEMO_MODE: ${DEMO_MODE:-true}
+      DEMO_MODE: ${DEMO_MODE:-false}
       DEMO_USER_EMAIL: ${DEMO_USER_EMAIL:-demo@devhandover.ai}
-      GITHUB_PAT: ${GITHUB_PAT:-}
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
       GITHUB_CALLBACK_URL: ${GITHUB_CALLBACK_URL:-http://localhost/api/v1/github/callback}
