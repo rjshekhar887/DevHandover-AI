@@ -48,6 +48,39 @@ async function findAuthorizedIngestion(
 const MAX_FILE_SIZE = 1024 * 1024; // 1MB per file
 const MAX_TOTAL_SIZE = 50 * 1024 * 1024; // 50MB total
 const MAX_FILE_COUNT = 5000;
+const STALE_INGESTION_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes without heartbeat
+
+/**
+ * Safely recovers crashed/stalled PENDING or PROCESSING ingestion rows whose
+ * heartbeat has gone stale, without interrupting live workers.
+ */
+export async function recoverStaleIngestions(
+  staleAfterMs = STALE_INGESTION_TIMEOUT_MS,
+  repositoryId?: string,
+  db: IngestionClient = prisma
+): Promise<number> {
+  const now = new Date();
+  const cutoff = new Date(now.getTime() - staleAfterMs);
+
+  const result = await db.repositoryIngestion.updateMany({
+    where: {
+      ...(repositoryId ? { repositoryId } : {}),
+      status: { in: ['PENDING', 'PROCESSING'] },
+      OR: [
+        { lastHeartbeatAt: { lt: cutoff } },
+        { lastHeartbeatAt: null, startedAt: { lt: cutoff } },
+        { lastHeartbeatAt: null, startedAt: null, createdAt: { lt: cutoff } },
+      ],
+    },
+    data: {
+      status: 'FAILED',
+      error: 'Ingestion timed out or worker crashed',
+      completedAt: now,
+    },
+  });
+
+  return result.count;
+}
 const EXCLUDED_DIRS = ['.git', 'node_modules', 'dist', 'build', 'vendor', 'coverage', '.next', '.nuxt', 'target', 'out', 'bin', 'obj'];
 const EXCLUDED_EXTENSIONS = ['.lock', '.log', '.map', '.min.js', '.min.css'];
 const TEXT_EXTENSIONS = [
@@ -302,6 +335,9 @@ export async function startRepositoryIngestion(
   repo: string,
   branch: string
 ) {
+  // Recover any stale/crashed ingestion for this repository before acquiring the slot.
+  await recoverStaleIngestions(STALE_INGESTION_TIMEOUT_MS, repositoryId);
+
   // Prevent duplicate concurrent ingestion jobs for the same repository.
   const activeIngestion = await prisma.repositoryIngestion.findFirst({
     where: {
@@ -317,12 +353,14 @@ export async function startRepositoryIngestion(
   // Create ingestion record atomically; PostgreSQL partial unique index
   // (repository_ingestions_active_unique_idx) rejects duplicate active jobs across instances.
   let ingestion;
+  const startedAt = new Date();
   try {
     ingestion = await prisma.repositoryIngestion.create({
       data: {
         repositoryId,
         status: 'PROCESSING',
-        startedAt: new Date(),
+        startedAt,
+        lastHeartbeatAt: startedAt,
       },
     });
   } catch (error) {
@@ -436,12 +474,13 @@ async function processIngestion(
           processedFiles++;
           processedSize += fileContent.size;
 
-          // Update progress
+          // Update progress & heartbeat so live workers are never mistaken for crashed jobs
           await prisma.repositoryIngestion.update({
             where: { id: ingestionId },
             data: {
               processedFiles,
               processedSize,
+              lastHeartbeatAt: new Date(),
             },
           });
         } catch (fileError) {

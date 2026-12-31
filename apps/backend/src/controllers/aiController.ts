@@ -188,7 +188,7 @@ export const startHandoverPipeline = asyncHandler(async (req: Request, res: Resp
   const payload = await withConcurrencyLock(
     `handover:${projectId}`,
     'A handover pipeline is already running for this project. Please wait for it to finish.',
-    async () => {
+    async (lock) => {
       // 1. Context ingestion
       let context: RepositoryContext;
       if (useMock) {
@@ -217,11 +217,17 @@ export const startHandoverPipeline = asyncHandler(async (req: Request, res: Resp
         }
       }
 
+      // Fencing check before mutating gaps/interviews
+      await lock.assertStillOwned();
+
       // 2. Knowledge gap detection
       const gapResult = await detectKnowledgeGaps(context, userId, {
         replaceExisting: replaceExistingGaps,
         heuristicsOnly,
       });
+
+      // Fencing check before creating interview questions
+      await lock.assertStillOwned();
 
       // 3. Initial interview question generation
       const interview = await generateInitialInterview({

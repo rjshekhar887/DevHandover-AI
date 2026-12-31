@@ -98,7 +98,7 @@ describe('HTTP timeout/retry and distributed concurrency lock utilities', () => 
     let capturedOwner = '';
     prismaMock.$queryRaw.mockImplementationOnce(async (_strings: unknown, _key: string, ownerToken: string) => {
       capturedOwner = ownerToken;
-      return [{ ownerToken }];
+      return [{ ownerToken, fencingToken: 1n }];
     });
 
     await expect(

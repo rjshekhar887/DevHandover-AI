@@ -233,6 +233,7 @@ model RepositoryIngestion {
   error           String?
   errorDetails    String?  // JSON string for detailed error info
   startedAt       DateTime?
+  lastHeartbeatAt DateTime?
   completedAt     DateTime?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
@@ -242,6 +243,7 @@ model RepositoryIngestion {
 
   @@index([repositoryId, status])
   @@index([repositoryId, createdAt])
+  @@index([status, lastHeartbeatAt])
   @@map("repository_ingestions")
 }
 
@@ -396,10 +398,11 @@ model RateLimitBucket {
 }
 
 model OperationLock {
-  key        String   @id
-  ownerToken String
-  expiresAt  DateTime
-  createdAt  DateTime @default(now())
+  key          String   @id
+  ownerToken   String
+  fencingToken BigInt   @default(1)
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
 
   @@index([expiresAt])
   @@map("operation_locks")

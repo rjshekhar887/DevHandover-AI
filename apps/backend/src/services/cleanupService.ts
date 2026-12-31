@@ -1,8 +1,10 @@
 import { prisma } from '../prisma/client';
 import { logger } from '../utils/logger';
+import { recoverStaleIngestions } from './ingestionService';
 
 /**
- * Safely removes expired OAuth states and already-expired session revocations.
+ * Safely removes expired OAuth states, already-expired session revocations,
+ * expired rate-limit buckets, expired locks, and recovers stalled ingestions.
  * Never deletes active OAuth states or revocations whose tokens have not yet expired.
  */
 export async function cleanupExpiredAuthRecords(now = new Date()): Promise<{
@@ -10,8 +12,9 @@ export async function cleanupExpiredAuthRecords(now = new Date()): Promise<{
   deletedRevokedSessions: number;
   deletedRateLimitBuckets: number;
   deletedOperationLocks: number;
+  recoveredIngestions: number;
 }> {
-  const [oauthResult, revokedResult, rateLimitResult, lockResult] = await Promise.all([
+  const [oauthResult, revokedResult, rateLimitResult, lockResult, recoveredIngestions] = await Promise.all([
     prisma.oAuthState.deleteMany({
       where: { expiresAt: { lt: now } },
     }),
@@ -24,14 +27,22 @@ export async function cleanupExpiredAuthRecords(now = new Date()): Promise<{
     prisma.operationLock.deleteMany({
       where: { expiresAt: { lt: now } },
     }),
+    recoverStaleIngestions(),
   ]);
 
-  if (oauthResult.count > 0 || revokedResult.count > 0 || rateLimitResult.count > 0 || lockResult.count > 0) {
+  if (
+    oauthResult.count > 0 ||
+    revokedResult.count > 0 ||
+    rateLimitResult.count > 0 ||
+    lockResult.count > 0 ||
+    recoveredIngestions > 0
+  ) {
     logger.info('Cleaned up expired auth and reliability records', {
       deletedOAuthStates: oauthResult.count,
       deletedRevokedSessions: revokedResult.count,
       deletedRateLimitBuckets: rateLimitResult.count,
       deletedOperationLocks: lockResult.count,
+      recoveredIngestions,
     });
   }
 
@@ -40,6 +51,7 @@ export async function cleanupExpiredAuthRecords(now = new Date()): Promise<{
     deletedRevokedSessions: revokedResult.count,
     deletedRateLimitBuckets: rateLimitResult.count,
     deletedOperationLocks: lockResult.count,
+    recoveredIngestions,
   };
 }
 

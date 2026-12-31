@@ -102,7 +102,7 @@ export async function analyzeProject(projectId: string, userId: string) {
   return withConcurrencyLock(
     `analyze:${projectId}`,
     'An analysis is already running for this project. Please wait for it to finish.',
-    async () => {
+    async (lock) => {
       const project = await prisma.project.findFirst({ where: { id: projectId, ownerId: userId }, include: { repositories: { include: { ingestions: { where: { status: 'COMPLETED' }, take: 1 } } } } });
       if (!project) throw new BadRequestError('Project not found or not owned by the authenticated user');
       const repositoryIds = project.repositories.filter(repository => repository.ingestions.length > 0).map(repository => repository.id);
@@ -114,6 +114,8 @@ export async function analyzeProject(projectId: string, userId: string) {
       validateEvidence(analysis, new Set(sourceFiles.map(file => file.path)));
       const evidenceRows = analysis.handover.evidence.map(evidence => ({ type: 'SOURCE_CODE', source: evidence.path, reference: evidence.reason, description: evidence.reason, confidence: 0.85 }));
       return prisma.$transaction(async tx => {
+        // Fencing check: refuse to commit if this worker's lease expired and was reclaimed.
+        await lock.assertStillOwned(tx);
         const saved = await tx.projectAnalysis.create({ data: { projectId, status: 'COMPLETED', summary: analysis.summary, architecture: JSON.stringify(analysis.architecture), modules: JSON.stringify(analysis.modules), dependencies: JSON.stringify(analysis.dependencies), contributors: JSON.stringify([]), techDecisions: JSON.stringify(analysis.techDecisions), startedAt: new Date(), completedAt: new Date() } });
         for (const gap of analysis.knowledgeGaps) await tx.knowledgeGap.create({ data: { projectId, title: gap.title, description: `${gap.description}\nEvidence: ${gap.evidence.map(e => e.path).join(', ')}`, category: gap.category, severity: gap.severity || 'MEDIUM', filePaths: JSON.stringify(gap.evidence.map(e => e.path)) } });
         for (const risk of analysis.risks) await tx.projectRisk.create({ data: { projectId, title: risk.title, description: `${risk.description}\nEvidence: ${risk.evidence.map(e => e.path).join(', ')}`, category: risk.category, likelihood: risk.likelihood || 'MEDIUM', impact: risk.impact || 'MEDIUM', mitigation: risk.mitigation } });

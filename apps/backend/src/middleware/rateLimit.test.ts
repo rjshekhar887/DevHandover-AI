@@ -76,4 +76,20 @@ describe('Rate limiting middleware', () => {
     // Tenant isolation: user-b is unaffected by user-a hitting the limit
     expect(b1.status).toBe(200);
   });
+
+  it('ignores spoofed X-Forwarded-For headers when trust proxy is 0', async () => {
+    const r1 = await fetch(`${baseUrl}/limited`, {
+      headers: { 'x-forwarded-for': '203.0.113.1' },
+    });
+    const r2 = await fetch(`${baseUrl}/limited`, {
+      headers: { 'x-forwarded-for': '203.0.113.2' },
+    });
+    const r3 = await fetch(`${baseUrl}/limited`, {
+      headers: { 'x-forwarded-for': '203.0.113.3' },
+    });
+
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(r3.status).toBe(429);
+  });
 });

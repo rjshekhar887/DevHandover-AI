@@ -2,7 +2,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PrismaClient } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
 import { decryptOAuthToken, encryptOAuthToken, isEncryptedToken } from '../utils/tokenEncryption';
-import { acquireDistributedLock, releaseDistributedLock } from '../utils/concurrency';
+import {
+  acquireDistributedLock,
+  assertLockStillOwned,
+  releaseDistributedLock,
+  renewDistributedLock,
+} from '../utils/concurrency';
+import { recoverStaleIngestions } from '../services/ingestionService';
 
 const TEST_DB_URL = process.env.TEST_DATABASE_URL;
 const describePg = TEST_DB_URL ? describe : describe.skip;
@@ -541,5 +547,113 @@ describePg('PostgreSQL integration: tenant isolation, constraints, OAuth state &
     } finally {
       await Promise.all([clientA.$disconnect(), clientB.$disconnect()]);
     }
+  });
+
+  it('prevents a stalled worker A from committing or releasing after worker B reclaims an expired lease', async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const key = `fence:proj-${suffix}`;
+    const clientA = new PrismaClient({ datasources: { db: { url: TEST_DB_URL } } });
+    const clientB = new PrismaClient({ datasources: { db: { url: TEST_DB_URL } } });
+
+    try {
+      // Worker A acquires with a very short lease (150ms).
+      const lockA = await acquireDistributedLock(key, 150, clientA);
+      expect(lockA.acquired).toBe(true);
+      expect(lockA.fencingToken).toBe(1n);
+
+      // Worker A stalls until lease expires.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+
+      // Worker B reclaims the expired lease and receives a strictly higher fencingToken.
+      const lockB = await acquireDistributedLock(key, 60_000, clientB);
+      expect(lockB.acquired).toBe(true);
+      expect(lockB.fencingToken).toBe(2n);
+      expect(lockB.ownerToken).not.toBe(lockA.ownerToken);
+
+      // Worker A resumes: cannot assert ownership, cannot renew, and cannot release B's lock.
+      await expect(
+        assertLockStillOwned(key, lockA.ownerToken, lockA.fencingToken!, clientA)
+      ).rejects.toThrow(/lease expired|reclaimed/i);
+      expect(await renewDistributedLock(key, lockA.ownerToken, lockA.fencingToken!, 60_000, clientA)).toBe(false);
+      expect(await releaseDistributedLock(key, lockA.ownerToken, clientA)).toBe(false);
+
+      // Worker B still owns the lock and releases it cleanly.
+      await assertLockStillOwned(key, lockB.ownerToken, lockB.fencingToken!, clientB);
+      expect(await releaseDistributedLock(key, lockB.ownerToken, clientB)).toBe(true);
+    } finally {
+      await Promise.all([clientA.$disconnect(), clientB.$disconnect()]);
+    }
+  });
+
+  it('recovers stale crashed ingestions without interrupting live workers', async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const now = new Date();
+    const staleTime = new Date(now.getTime() - 20 * 60 * 1000);
+    const user = await prisma.user.create({
+      data: { email: `pg-rec-${suffix}@example.test`, name: 'Recovery User' },
+    });
+    const project = await prisma.project.create({
+      data: { name: `Rec Project ${suffix}`, ownerId: user.id },
+    });
+    const staleRepo = await prisma.repository.create({
+      data: {
+        githubId: `stale-${suffix}`,
+        name: `stale-${suffix}`,
+        fullName: `acme/stale-${suffix}`,
+        url: `https://github.com/acme/stale-${suffix}`,
+        cloneUrl: `https://github.com/acme/stale-${suffix}.git`,
+        githubCreatedAt: now,
+        githubUpdatedAt: now,
+        projectId: project.id,
+      },
+    });
+    const liveRepo = await prisma.repository.create({
+      data: {
+        githubId: `live-${suffix}`,
+        name: `live-${suffix}`,
+        fullName: `acme/live-${suffix}`,
+        url: `https://github.com/acme/live-${suffix}`,
+        cloneUrl: `https://github.com/acme/live-${suffix}.git`,
+        githubCreatedAt: now,
+        githubUpdatedAt: now,
+        projectId: project.id,
+      },
+    });
+
+    const staleJob = await prisma.repositoryIngestion.create({
+      data: {
+        repositoryId: staleRepo.id,
+        status: 'PROCESSING',
+        startedAt: staleTime,
+        lastHeartbeatAt: staleTime,
+      },
+    });
+    const liveJob = await prisma.repositoryIngestion.create({
+      data: {
+        repositoryId: liveRepo.id,
+        status: 'PROCESSING',
+        startedAt: staleTime,
+        lastHeartbeatAt: now, // Live worker recently heartbeated!
+      },
+    });
+
+    const recoveredCount = await recoverStaleIngestions(15 * 60 * 1000, undefined, prisma);
+    expect(recoveredCount).toBeGreaterThanOrEqual(1);
+
+    const afterStale = await prisma.repositoryIngestion.findUniqueOrThrow({ where: { id: staleJob.id } });
+    const afterLive = await prisma.repositoryIngestion.findUniqueOrThrow({ where: { id: liveJob.id } });
+    expect(afterStale.status).toBe('FAILED');
+    expect(afterLive.status).toBe('PROCESSING');
+
+    // Stale repo is unblocked for retry; live repo remains protected by partial unique index.
+    const retryStale = await prisma.repositoryIngestion.create({
+      data: { repositoryId: staleRepo.id, status: 'PROCESSING', startedAt: now, lastHeartbeatAt: now },
+    });
+    expect(retryStale.status).toBe('PROCESSING');
+    await expect(
+      prisma.repositoryIngestion.create({
+        data: { repositoryId: liveRepo.id, status: 'PROCESSING', startedAt: now, lastHeartbeatAt: now },
+      })
+    ).rejects.toMatchObject({ code: 'P2002' });
   });
 });

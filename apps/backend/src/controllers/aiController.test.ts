@@ -21,6 +21,7 @@ const { prismaMock, aiServiceMock, authzMock } = vi.hoisted(() => ({
       update: vi.fn(),
     },
     operationLock: {
+      findFirst: vi.fn(),
       deleteMany: vi.fn(),
     },
     $queryRaw: vi.fn(),
@@ -87,7 +88,8 @@ describe('AI Handover Routes', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    prismaMock.$queryRaw.mockImplementation(async (_strings: unknown, _key: string, ownerToken: string) => [{ ownerToken }]);
+    prismaMock.$queryRaw.mockImplementation(async (_strings: unknown, _key: string, ownerToken: string) => [{ ownerToken, fencingToken: 1n }]);
+    prismaMock.operationLock.findFirst.mockResolvedValue({ key: 'mock-lock' });
     prismaMock.operationLock.deleteMany.mockResolvedValue({ count: 1 });
     authzMock.requireProjectAccess.mockResolvedValue({
       id: PROJECT_ID,

@@ -18,6 +18,7 @@ const { prismaMock } = vi.hoisted(() => ({
       findMany: vi.fn(),
     },
     operationLock: {
+      findFirst: vi.fn(),
       deleteMany: vi.fn(),
     },
     $queryRaw: vi.fn(),
@@ -165,7 +166,8 @@ describe('Project route authorization', () => {
     createdProjectNumber = 0;
     vi.clearAllMocks();
 
-    prismaMock.$queryRaw.mockImplementation(async (_strings: unknown, _key: string, ownerToken: string) => [{ ownerToken }]);
+    prismaMock.$queryRaw.mockImplementation(async (_strings: unknown, _key: string, ownerToken: string) => [{ ownerToken, fencingToken: 1n }]);
+    prismaMock.operationLock.findFirst.mockResolvedValue({ key: 'mock-lock' });
     prismaMock.operationLock.deleteMany.mockResolvedValue({ count: 1 });
     prismaMock.$transaction.mockImplementation(async (callback: (tx: typeof prismaMock) => Promise<unknown>) =>
       callback(prismaMock)

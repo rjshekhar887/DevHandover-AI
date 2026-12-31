@@ -37,10 +37,11 @@ DevHandover AI uses **GitHub OAuth** with **HttpOnly signed session cookies** wh
 
 ## Reliability, Proxy & Multi-Instance Configuration
 
-- **`TRUST_PROXY`** (do **not** assume `1` is universally safe):
-  - `0` — local development / direct traffic (no reverse proxy).
-  - `1` — single edge proxy (direct browser → Render).
-  - `2` — two proxies (browser → Vercel rewrite proxy → Render).
+- **`TRUST_PROXY`** (do **not** assume `1` is universally safe, and do **not** allow clients to bypass the edge proxy directly when using hop counts > 0):
+  - `0` — local development / direct traffic (no reverse proxy); spoofed `X-Forwarded-For` headers are ignored.
+  - `1` — single edge proxy **only** when direct origin access is blocked (e.g. direct browser → Render edge).
+  - `2` — two proxies **only** when the Render service is not called directly in parallel (e.g. all browser traffic routed strictly through Vercel rewrite proxy → Render).
+  - **Warning:** If Render is simultaneously reachable both directly and through Vercel, a numeric hop count lets direct callers spoof one forwarding hop. Use a single ingress path (either all traffic via custom domain `api.yourdomain.com` with `TRUST_PROXY=1`, or all traffic via Vercel proxy).
 - **`RATE_LIMIT_STORE=postgres`** (default): shared atomic rate-limit buckets stored in PostgreSQL (`rate_limit_buckets`). `apiRateLimiter` runs after `attachUserIfPresent` so authenticated traffic is keyed by `userId` while unauthenticated traffic falls back to IP.
 - **`OPERATION_LOCK_TTL_MS=300000`**: lease duration for PostgreSQL distributed locks (`operation_locks`) preventing overlapping analysis/handover jobs across instances, with safe owner-token release and expired-lease recovery.
 - **Database-enforced ingestion uniqueness:** `repository_ingestions_active_unique_idx` guarantees at most one `PENDING`/`PROCESSING` ingestion per repository across all backend instances.
