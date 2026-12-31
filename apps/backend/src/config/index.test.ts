@@ -88,15 +88,33 @@ describe('Environment configuration parsing and security guards', () => {
     }
   });
 
-  it('allows production configuration when DEMO_MODE is false or unset', () => {
-    const unset = envSchema.safeParse({ ...baseEnv, NODE_ENV: 'production' });
+  it('allows production configuration when DEMO_MODE is false and encryption key is valid', () => {
+    const validKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const unset = envSchema.safeParse({
+      ...baseEnv,
+      NODE_ENV: 'production',
+      OAUTH_TOKEN_ENCRYPTION_KEY: validKey,
+    });
     const explicitFalse = envSchema.safeParse({
       ...baseEnv,
       NODE_ENV: 'production',
       DEMO_MODE: 'false',
+      OAUTH_TOKEN_ENCRYPTION_KEY: validKey,
     });
 
     expect(unset.success).toBe(true);
     expect(explicitFalse.success).toBe(true);
+  });
+
+  it('requires a valid 32-byte OAUTH_TOKEN_ENCRYPTION_KEY in production', () => {
+    const missing = envSchema.safeParse({ ...baseEnv, NODE_ENV: 'production' });
+    const invalid = envSchema.safeParse({
+      ...baseEnv,
+      NODE_ENV: 'production',
+      OAUTH_TOKEN_ENCRYPTION_KEY: 'too-short',
+    });
+
+    expect(missing.success).toBe(false);
+    expect(invalid.success).toBe(false);
   });
 });

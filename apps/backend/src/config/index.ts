@@ -45,6 +45,11 @@ export const envSchema = z.object({
   GITHUB_CLIENT_SECRET: z.string().optional(),
   GITHUB_CALLBACK_URL: z.string().url().optional(),
 
+  // OAuth token encryption (AES-256-GCM; 32-byte key as 64 hex chars or base64)
+  OAUTH_TOKEN_ENCRYPTION_KEY: z.string().optional(),
+  OAUTH_TOKEN_ENCRYPTION_KEY_ID: z.string().min(1).max(32).default('v1'),
+  OAUTH_TOKEN_ENCRYPTION_PREVIOUS_KEYS: z.string().optional(),
+
   // LLM Provider
   LLM_PROVIDER: z.enum(['openai', 'nim', 'custom']).default('openai'),
   LLM_API_KEY: z.string().optional(),
@@ -64,6 +69,27 @@ export const envSchema = z.object({
       path: ['DEMO_MODE'],
       message: 'DEMO_MODE cannot be enabled when NODE_ENV is production',
     });
+  }
+
+  if (data.NODE_ENV === 'production' && !data.OAUTH_TOKEN_ENCRYPTION_KEY) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['OAUTH_TOKEN_ENCRYPTION_KEY'],
+      message: 'OAUTH_TOKEN_ENCRYPTION_KEY is required when NODE_ENV is production',
+    });
+  }
+
+  if (data.OAUTH_TOKEN_ENCRYPTION_KEY) {
+    const trimmed = data.OAUTH_TOKEN_ENCRYPTION_KEY.trim();
+    const isValidHex = /^[0-9a-fA-F]{64}$/.test(trimmed);
+    const isValidBase64 = !isValidHex && Buffer.from(trimmed, 'base64').length === 32;
+    if (!isValidHex && !isValidBase64) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['OAUTH_TOKEN_ENCRYPTION_KEY'],
+        message: 'OAUTH_TOKEN_ENCRYPTION_KEY must be a 32-byte key (64 hex chars or base64)',
+      });
+    }
   }
 });
 

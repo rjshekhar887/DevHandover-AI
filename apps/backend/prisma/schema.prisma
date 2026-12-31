@@ -1,13 +1,12 @@
 // Prisma Schema for DevHandover AI
-// Database models for the project handover platform
-// SQLite-compatible: uses String for JSON, enums, and arrays
+// Database models for the project handover platform (PostgreSQL)
 
 generator client {
   provider = "prisma-client-js"
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -31,8 +30,26 @@ model User {
   ownedRisks    ProjectRisk[] @relation("RiskOwner")
   approvedDocs  HandoverDocument[] @relation("DocumentApprover")
   githubConnection GitHubConnection?
+  oauthStates   OAuthState[]
 
   @@map("users")
+}
+
+model OAuthState {
+  id             String    @id @default(cuid())
+  stateHash      String    @unique
+  userId         String
+  browserBinding String
+  redirectUri    String?
+  expiresAt      DateTime
+  consumedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("oauth_states")
 }
 
 model Workspace {
@@ -116,9 +133,9 @@ model GitHubConnection {
 
 model Repository {
   id                String   @id @default(cuid())
-  githubId          String   @unique // GitHub repository ID (numeric as string)
+  githubId          String   // GitHub repository ID (numeric as string)
   name              String
-  fullName          String   @unique // owner/repo
+  fullName          String   // owner/repo
   url               String
   cloneUrl          String
   defaultBranch     String   @default("main")
@@ -144,6 +161,13 @@ model Repository {
   files             RepositoryFile[]
   ingestions        RepositoryIngestion[]
 
+  // Tenant/project-scoped uniqueness so independent users can persist the same public repo.
+  @@unique([projectId, githubId])
+  @@unique([projectId, fullName])
+  @@unique([githubConnectionId, githubId])
+  @@unique([githubConnectionId, fullName])
+  @@index([githubId])
+  @@index([fullName])
   @@index([projectId])
   @@index([githubConnectionId])
   @@map("repositories")

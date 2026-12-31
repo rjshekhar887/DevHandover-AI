@@ -230,62 +230,39 @@ async function persistContext(
 ): Promise<void> {
   try {
     await prisma.$transaction(async (tx) => {
-      const existing = await tx.repository.findUnique({
-        where: { githubId: repoMeta.githubId },
-        select: { id: true, projectId: true, githubConnectionId: true },
-      });
-
-      let repositoryId: string;
-      if (existing) {
-        if (existing.projectId && existing.projectId !== context.projectId) {
-          throw new ConflictError('Repository is already linked to another project');
-        }
-        if (
-          existing.githubConnectionId &&
-          existing.githubConnectionId !== repoMeta.githubConnectionId
-        ) {
-          throw new ConflictError('Repository is already linked to another GitHub connection');
-        }
-
-        const updateResult = await tx.repository.updateMany({
-          where: {
-            id: existing.id,
-            projectId: existing.projectId,
-            githubConnectionId: existing.githubConnectionId,
-          },
-          data: {
+      // Strictly scoped by (projectId, githubId) so independent users can persist
+      // and analyze the same public repository without sharing or overwriting data.
+      const repository = await tx.repository.upsert({
+        where: {
+          projectId_githubId: {
             projectId: context.projectId,
-            defaultBranch: context.repository.defaultBranch,
-            description: context.repository.description,
-            language: context.repository.language,
-            githubUpdatedAt: repoMeta.githubUpdatedAt,
-          },
-        });
-        if (updateResult.count === 0) {
-          throw new ConflictError('Repository ownership changed; retry the request');
-        }
-        repositoryId = existing.id;
-      } else {
-        const created = await tx.repository.create({
-          data: {
             githubId: repoMeta.githubId,
-            name: repoMeta.name,
-            fullName: context.repository.fullName,
-            url: repoMeta.url,
-            cloneUrl: repoMeta.cloneUrl,
-            isPrivate: repoMeta.isPrivate,
-            defaultBranch: context.repository.defaultBranch,
-            description: context.repository.description,
-            language: context.repository.language,
-            githubCreatedAt: repoMeta.githubCreatedAt,
-            githubUpdatedAt: repoMeta.githubUpdatedAt,
-            projectId: context.projectId,
-            githubConnectionId: repoMeta.githubConnectionId,
           },
-          select: { id: true },
-        });
-        repositoryId = created.id;
-      }
+        },
+        update: {
+          defaultBranch: context.repository.defaultBranch,
+          description: context.repository.description,
+          language: context.repository.language,
+          githubUpdatedAt: repoMeta.githubUpdatedAt,
+          ...(repoMeta.githubConnectionId ? { githubConnectionId: repoMeta.githubConnectionId } : {}),
+        },
+        create: {
+          githubId: repoMeta.githubId,
+          name: repoMeta.name,
+          fullName: context.repository.fullName,
+          url: repoMeta.url,
+          cloneUrl: repoMeta.cloneUrl,
+          isPrivate: repoMeta.isPrivate,
+          defaultBranch: context.repository.defaultBranch,
+          description: context.repository.description,
+          language: context.repository.language,
+          githubCreatedAt: repoMeta.githubCreatedAt,
+          githubUpdatedAt: repoMeta.githubUpdatedAt,
+          projectId: context.projectId,
+          githubConnectionId: repoMeta.githubConnectionId,
+        },
+        select: { id: true },
+      });
 
       for (const file of context.files) {
         const data = {
@@ -299,15 +276,15 @@ async function persistContext(
           isDocumentation: file.isDocumentation,
         };
         await tx.repositoryFile.upsert({
-          where: { repositoryId_path: { repositoryId, path: file.path } },
+          where: { repositoryId_path: { repositoryId: repository.id, path: file.path } },
           update: data,
-          create: { ...data, repositoryId, path: file.path },
+          create: { ...data, repositoryId: repository.id, path: file.path },
         });
       }
     });
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      throw new ConflictError('Repository is already registered to another account or project');
+      throw new ConflictError('Repository is already being persisted for this project or connection');
     }
     throw error;
   }

@@ -3,14 +3,14 @@
  */
 
 import { Request, Response, NextFunction } from 'express';
-import { AnyZodObject, ZodError } from 'zod';
+import { ZodError, ZodType } from 'zod';
 import { ValidationError } from '../utils/errors';
 
 /**
  * Validate request against a Zod schema
  * Supports validating body, query, params, or all
  */
-export const validate = (schema: AnyZodObject) =>
+export const validate = (schema: ZodType) =>
   async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
     try {
       await schema.parseAsync({
@@ -31,7 +31,7 @@ export const validate = (schema: AnyZodObject) =>
 /**
  * Validate only request body
  */
-export const validateBody = (schema: AnyZodObject) =>
+export const validateBody = (schema: ZodType) =>
   async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
     try {
       req.body = await schema.parseAsync(req.body);
@@ -48,10 +48,10 @@ export const validateBody = (schema: AnyZodObject) =>
 /**
  * Validate only query parameters
  */
-export const validateQuery = (schema: AnyZodObject) =>
+export const validateQuery = (schema: ZodType) =>
   async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
     try {
-      req.query = await schema.parseAsync(req.query);
+      req.query = (await schema.parseAsync(req.query)) as Request['query'];
       next();
     } catch (error) {
       if (error instanceof ZodError) {
@@ -65,10 +65,10 @@ export const validateQuery = (schema: AnyZodObject) =>
 /**
  * Validate only route parameters
  */
-export const validateParams = (schema: AnyZodObject) =>
+export const validateParams = (schema: ZodType) =>
   async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
     try {
-      req.params = await schema.parseAsync(req.params);
+      req.params = (await schema.parseAsync(req.params)) as Request['params'];
       next();
     } catch (error) {
       if (error instanceof ZodError) {

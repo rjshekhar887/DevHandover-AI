@@ -12,6 +12,8 @@
     "start:backend": "npm run start --workspace=apps/backend",
     "db:generate": "npm run db:generate --workspace=apps/backend",
     "db:migrate": "npm run db:migrate --workspace=apps/backend",
+    "db:migrate:deploy": "npm run db:migrate:deploy --workspace=apps/backend",
+    "db:migrate:status": "npm run db:migrate:status --workspace=apps/backend",
     "db:push": "npm run db:push --workspace=apps/backend",
     "db:studio": "npm run db:studio --workspace=apps/backend",
     "lint": "echo 'Lint not configured yet'",

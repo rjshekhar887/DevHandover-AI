@@ -219,7 +219,8 @@ describe('GitHub ingestion project authorization', () => {
     expect(ingestionServiceMock.startRepositoryIngestion).not.toHaveBeenCalled();
   });
 
-  it('rejects ingestion with 409 when repository is already registered to another connection or project', async () => {
+  it('rejects ingestion with 409 on concurrent P2002 conflict within the same connection or project', async () => {
+    const { Prisma } = await import('@prisma/client');
     prismaMock.repository.findFirst.mockReset().mockResolvedValueOnce(null);
     githubServiceMock.fetchRepository.mockResolvedValueOnce({
       id: 999,
@@ -240,16 +241,16 @@ describe('GitHub ingestion project authorization', () => {
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     });
-    prismaMock.repository.findUnique.mockResolvedValueOnce({
-      id: 'existing-other-user-repo',
-      githubConnectionId: 'connection-b',
-      projectId: PROJECT_B,
-    });
+    prismaMock.repository.create.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+        code: 'P2002',
+        clientVersion: '5.22.0',
+      })
+    );
 
     const response = await request(PROJECT_A);
 
     expect(response.status).toBe(409);
-    expect(prismaMock.repository.create).not.toHaveBeenCalled();
     expect(prismaMock.repository.updateMany).not.toHaveBeenCalled();
     expect(ingestionServiceMock.startRepositoryIngestion).not.toHaveBeenCalled();
   });

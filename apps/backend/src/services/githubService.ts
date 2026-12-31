@@ -7,6 +7,7 @@ import { config } from '../config';
 import { prisma } from '../prisma/client';
 import { logger } from '../utils/logger';
 import { UnauthorizedError, BadRequestError, ServiceUnavailableError, InternalServerError } from '../utils/errors';
+import { encryptOAuthToken, decryptOAuthToken } from '../utils/tokenEncryption';
 
 // Types
 export interface GitHubTokenResponse {
@@ -171,9 +172,7 @@ export async function fetchGitHubEmails(accessToken: string): Promise<Array<{ em
 }
 
 /**
- * Store or update GitHub connection for a user.
- *
- * Note: envelope encryption for stored OAuth access tokens is deferred to Phase 2.
+ * Store or update GitHub connection for a user with AES-256-GCM token encryption.
  */
 export async function upsertGitHubConnection(
   userId: string,
@@ -182,6 +181,7 @@ export async function upsertGitHubConnection(
   scope: string
 ): Promise<void> {
   try {
+    const encryptedToken = encryptOAuthToken(accessToken);
     await prisma.$transaction(async (tx) => {
       await tx.gitHubConnection.upsert({
         where: { userId },
@@ -191,7 +191,7 @@ export async function upsertGitHubConnection(
           name: githubUser.name,
           email: githubUser.email,
           avatarUrl: githubUser.avatar_url,
-          accessToken,
+          accessToken: encryptedToken,
           scope,
           tokenType: 'bearer',
           connectedAt: new Date(),
@@ -204,7 +204,7 @@ export async function upsertGitHubConnection(
           name: githubUser.name,
           email: githubUser.email,
           avatarUrl: githubUser.avatar_url,
-          accessToken,
+          accessToken: encryptedToken,
           scope,
           tokenType: 'bearer',
         },
@@ -228,12 +228,17 @@ export async function upsertGitHubConnection(
 }
 
 /**
- * Get GitHub connection for a user
+ * Get GitHub connection for a user (decrypting the stored access token).
  */
 export async function getGitHubConnection(userId: string) {
-  return prisma.gitHubConnection.findUnique({
+  const connection = await prisma.gitHubConnection.findUnique({
     where: { userId },
   });
+  if (!connection) return null;
+  return {
+    ...connection,
+    accessToken: decryptOAuthToken(connection.accessToken),
+  };
 }
 
 /**

@@ -21,6 +21,9 @@ const { configMock, prismaMock } = vi.hoisted(() => ({
     JWT_SECRET: 'test-secret',
     JWT_EXPIRES_IN: '7d',
     LOG_LEVEL: 'info' as const,
+    OAUTH_TOKEN_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    OAUTH_TOKEN_ENCRYPTION_KEY_ID: 'v1',
+    OAUTH_TOKEN_ENCRYPTION_PREVIOUS_KEYS: '',
     GITHUB_PAT: undefined as string | undefined,
   },
   prismaMock: {
@@ -108,13 +111,15 @@ describe('GitHub Service', () => {
       html_url: 'https://github.com/test-user',
     };
 
-    it('persists the connection token and profile in one transaction without logging it', async () => {
+    it('encrypts the connection token and persists profile in one transaction without logging plaintext', async () => {
       await upsertGitHubConnection(userId, githubUser, token, 'repo');
 
       expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
       const connectionData = prismaMock.gitHubConnection.upsert.mock.calls[0][0];
-      expect(connectionData.create.accessToken).toBe(token);
-      expect(connectionData.update.accessToken).toBe(token);
+      expect(connectionData.create.accessToken).toMatch(/^enc:v1:v1:/);
+      expect(connectionData.update.accessToken).toMatch(/^enc:v1:v1:/);
+      expect(connectionData.create.accessToken).not.toContain(token);
+      expect(connectionData.update.accessToken).not.toContain(token);
       expect(prismaMock.user.update.mock.calls[0][0].data.githubLogin).toBe('test-user');
       const loggedValues = JSON.stringify([
         vi.mocked(logger.error).mock.calls,

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Prisma } from '@prisma/client';
 
 const { authzMock, prismaMock, loggerMock } = vi.hoisted(() => ({
   authzMock: {
@@ -9,9 +10,7 @@ const { authzMock, prismaMock, loggerMock } = vi.hoisted(() => ({
       findUnique: vi.fn(),
     },
     repository: {
-      findUnique: vi.fn(),
-      updateMany: vi.fn(),
-      create: vi.fn(),
+      upsert: vi.fn(),
     },
     repositoryFile: {
       upsert: vi.fn(),
@@ -30,14 +29,12 @@ vi.mock('../../config', () => ({
   config: {
     LLM_MODEL: 'gpt-4o',
     LLM_API_KEY: undefined,
-    GITHUB_PAT: 'should-never-be-used-shared-pat',
   },
 }));
 vi.mock('../../prisma/client', () => ({ prisma: prismaMock }));
 vi.mock('../projectAuthorization', () => authzMock);
 vi.mock('../../utils/logger', () => ({ logger: loggerMock }));
 
-import { Prisma } from '@prisma/client';
 import { getDemoContext, ingestGitHubContext } from './ingestion.service';
 import { ConflictError } from '../../utils/errors';
 
@@ -86,7 +83,7 @@ const mockPublicGitHubFetch = () => {
   return fetchMock;
 };
 
-describe('AI ingestion security and ownership isolation', () => {
+describe('AI ingestion security and tenant-scoped persistence', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     authzMock.requireProjectAccess.mockResolvedValue({
@@ -99,13 +96,15 @@ describe('AI ingestion security and ownership isolation', () => {
     prismaMock.$transaction.mockImplementation(
       async (callback: (tx: typeof prismaMock) => Promise<unknown>) => callback(prismaMock)
     );
+    prismaMock.repository.upsert.mockResolvedValue({ id: 'repo-project-b' });
+    prismaMock.repositoryFile.upsert.mockResolvedValue({});
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it('never falls back to shared GITHUB_PAT when user has no GitHub connection', async () => {
+  it('fetches public repos unauthenticated when user has no GitHub connection', async () => {
     const fetchMock = mockPublicGitHubFetch();
 
     const context = await ingestGitHubContext({
@@ -141,62 +140,36 @@ describe('AI ingestion security and ownership isolation', () => {
     expect(context.source).toBe('GITHUB_OAUTH');
     const firstHeaders = fetchMock.mock.calls[0][1].headers as Record<string, string>;
     expect(firstHeaders.Authorization).toBe('Bearer user-b-oauth-token');
-    expect(firstHeaders.Authorization).not.toContain('should-never-be-used-shared-pat');
   });
 
-  it('refuses to reassign a repository already linked to another project', async () => {
+  it('upserts repositories strictly by (projectId, githubId) for independent tenant persistence', async () => {
     mockPublicGitHubFetch();
-    prismaMock.repository.findUnique.mockResolvedValue({
-      id: 'repo-existing',
-      projectId: 'project-a',
-      githubConnectionId: null,
+
+    await ingestGitHubContext({
+      projectId: 'project-b',
+      userId: 'user-b',
+      owner: 'acme',
+      repo: 'public-repo',
+      persist: true,
     });
 
-    await expect(
-      ingestGitHubContext({
+    expect(prismaMock.repository.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        projectId_githubId: {
+          projectId: 'project-b',
+          githubId: '777',
+        },
+      },
+      create: expect.objectContaining({
         projectId: 'project-b',
-        userId: 'user-b',
-        owner: 'acme',
-        repo: 'public-repo',
-        persist: true,
-      })
-    ).rejects.toThrow(ConflictError);
-
-    expect(prismaMock.repository.updateMany).not.toHaveBeenCalled();
-    expect(prismaMock.repository.create).not.toHaveBeenCalled();
-    expect(prismaMock.repositoryFile.upsert).not.toHaveBeenCalled();
+        githubId: '777',
+      }),
+    }));
   });
 
-  it('refuses to reassign a repository already linked to another GitHub connection', async () => {
-    prismaMock.gitHubConnection.findUnique.mockResolvedValue({
-      id: 'conn-b',
-      accessToken: 'user-b-oauth-token',
-    });
+  it('converts concurrent P2002 upsert races into ConflictError instead of falling back to mock', async () => {
     mockPublicGitHubFetch();
-    prismaMock.repository.findUnique.mockResolvedValue({
-      id: 'repo-existing',
-      projectId: null,
-      githubConnectionId: 'conn-a',
-    });
-
-    await expect(
-      getDemoContext({
-        projectId: 'project-b',
-        userId: 'user-b',
-        owner: 'acme',
-        repo: 'public-repo',
-        persist: true,
-      })
-    ).rejects.toThrow(ConflictError);
-
-    expect(prismaMock.repository.updateMany).not.toHaveBeenCalled();
-    expect(prismaMock.repositoryFile.upsert).not.toHaveBeenCalled();
-  });
-
-  it('converts concurrent P2002 repository creation races into ConflictError instead of falling back to mock', async () => {
-    mockPublicGitHubFetch();
-    prismaMock.repository.findUnique.mockResolvedValue(null);
-    prismaMock.repository.create.mockRejectedValue(
+    prismaMock.repository.upsert.mockRejectedValue(
       new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
         code: 'P2002',
         clientVersion: '5.22.0',

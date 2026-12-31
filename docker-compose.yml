@@ -1,4 +1,19 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-devhandover}
+      POSTGRES_USER: ${POSTGRES_USER:-devhandover}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your environment}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-devhandover} -d ${POSTGRES_DB:-devhandover}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
   backend:
     build:
       context: .
@@ -7,7 +22,7 @@ services:
       NODE_ENV: production
       PORT: "3000"
       API_PREFIX: /api/v1
-      DATABASE_URL: file:/app/data/devhandover.db
+      DATABASE_URL: postgresql://${POSTGRES_USER:-devhandover}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your environment}@postgres:5432/${POSTGRES_DB:-devhandover}?schema=public
       CORS_ORIGIN: http://localhost
       CORS_CREDENTIALS: "true"
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in your environment}
@@ -15,14 +30,18 @@ services:
       LOG_LEVEL: info
       DEMO_MODE: ${DEMO_MODE:-false}
       DEMO_USER_EMAIL: ${DEMO_USER_EMAIL:-demo@devhandover.ai}
+      OAUTH_TOKEN_ENCRYPTION_KEY: ${OAUTH_TOKEN_ENCRYPTION_KEY:?Set OAUTH_TOKEN_ENCRYPTION_KEY in your environment}
+      OAUTH_TOKEN_ENCRYPTION_KEY_ID: ${OAUTH_TOKEN_ENCRYPTION_KEY_ID:-v1}
+      OAUTH_TOKEN_ENCRYPTION_PREVIOUS_KEYS: ${OAUTH_TOKEN_ENCRYPTION_PREVIOUS_KEYS:-}
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
       GITHUB_CALLBACK_URL: ${GITHUB_CALLBACK_URL:-http://localhost/api/v1/github/callback}
       LLM_PROVIDER: ${LLM_PROVIDER:-openai}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-gpt-4o}
-    volumes:
-      - backend_sqlite:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "3000:3000"
     healthcheck:
@@ -45,4 +64,4 @@ services:
     restart: unless-stopped
 
 volumes:
-  backend_sqlite:
+  postgres_data:
