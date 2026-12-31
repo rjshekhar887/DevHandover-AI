@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConflictError } from '../utils/errors';
 
-const { oauthStates, prismaMock, githubServiceMock, configState } = vi.hoisted(() => {
+const { oauthStates, revokedTokens, prismaMock, githubServiceMock, configState } = vi.hoisted(() => {
   const oauthStates = new Map<string, {
     id: string;
     stateHash: string;
@@ -15,12 +15,18 @@ const { oauthStates, prismaMock, githubServiceMock, configState } = vi.hoisted((
     expiresAt: Date;
     consumedAt: Date | null;
   }>();
+  const revokedTokens = new Set<string>();
 
   const prismaMock = {
     oAuthState: {
       create: vi.fn(),
       findUnique: vi.fn(),
       updateMany: vi.fn(),
+      deleteMany: vi.fn(),
+    },
+    revokedSession: {
+      findUnique: vi.fn(),
+      upsert: vi.fn(),
       deleteMany: vi.fn(),
     },
     user: {
@@ -63,7 +69,7 @@ const { oauthStates, prismaMock, githubServiceMock, configState } = vi.hoisted((
     isTest: true,
   };
 
-  return { oauthStates, prismaMock, githubServiceMock, configState };
+  return { oauthStates, revokedTokens, prismaMock, githubServiceMock, configState };
 });
 
 vi.mock('../config', () => configState);
@@ -121,9 +127,19 @@ describe('Production GitHub OAuth sign-in, session cookies, CSRF & logout', () =
   beforeEach(() => {
     vi.clearAllMocks();
     oauthStates.clear();
+    revokedTokens.clear();
     seq = 0;
     configState.isDemoMode = false;
     configState.isProduction = false;
+
+    prismaMock.revokedSession.findUnique.mockImplementation(async ({ where }: { where: { tokenHash: string } }) =>
+      revokedTokens.has(where.tokenHash) ? { id: 'rev-1' } : null
+    );
+    prismaMock.revokedSession.upsert.mockImplementation(async ({ where }: { where: { tokenHash: string } }) => {
+      revokedTokens.add(where.tokenHash);
+      return { id: 'rev-1', tokenHash: where.tokenHash };
+    });
+    prismaMock.revokedSession.deleteMany.mockResolvedValue({ count: 0 });
 
     prismaMock.$transaction.mockImplementation(
       async (cb: (tx: typeof prismaMock) => Promise<unknown>) => cb(prismaMock)
@@ -298,7 +314,7 @@ describe('Production GitHub OAuth sign-in, session cookies, CSRF & logout', () =
     expect(statuses).toEqual([302, 400]);
   });
 
-  it('enforces auth on /auth/me, blocks cross-origin CSRF cookie mutations, and clears cookie on logout', async () => {
+  it('enforces auth on /auth/me, blocks cross-origin CSRF cookie mutations, and revokes session server-side on logout', async () => {
     const unauthMe = await fetch(`${baseUrl}/api/v1/auth/me`);
     expect(unauthMe.status).toBe(401);
 
@@ -312,10 +328,31 @@ describe('Production GitHub OAuth sign-in, session cookies, CSRF & logout', () =
     });
     expect(csrfBlocked.status).toBe(403);
 
-    const logoutRes = await fetch(`${baseUrl}/api/v1/auth/logout`, { method: 'POST' });
+    // Pre-logout request succeeds
+    const beforeLogout = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(beforeLogout.status).toBe(200);
+
+    // Logout revokes token server-side AND clears cookie
+    const logoutRes = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
     expect(logoutRes.status).toBe(200);
     const cleared = logoutRes.headers.get('set-cookie') || '';
     expect(cleared).toContain('devhandover_session=');
     expect(cleared).toContain('Expires=Thu, 01 Jan 1970');
+
+    // Reusing the captured pre-logout cookie OR Bearer JWT must fail with 401
+    const reuseBearer = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(reuseBearer.status).toBe(401);
+
+    const reuseCookie = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Cookie: `devhandover_session=${token}` },
+    });
+    expect(reuseCookie.status).toBe(401);
   });
 });

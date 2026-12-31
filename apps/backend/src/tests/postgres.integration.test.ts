@@ -340,4 +340,34 @@ describePg('PostgreSQL integration: tenant isolation, constraints, OAuth state &
     expect(saved.accessToken).not.toContain(rawToken);
     expect(decryptOAuthToken(saved.accessToken)).toBe(rawToken);
   });
+
+  it('persists revoked session token hashes and enforces uniqueness in PostgreSQL', async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const tokenHash = createHash('sha256').update(`logout-token-${suffix}`).digest('hex');
+    const user = await prisma.user.create({
+      data: { email: `pg-rev-${suffix}@example.test`, name: 'Revoke User' },
+    });
+
+    const created = await prisma.revokedSession.create({
+      data: {
+        tokenHash,
+        userId: user.id,
+        expiresAt: new Date(Date.now() + 3600_000),
+      },
+    });
+    expect(created.tokenHash).toBe(tokenHash);
+
+    const found = await prisma.revokedSession.findUnique({ where: { tokenHash } });
+    expect(found?.id).toBe(created.id);
+
+    await expect(
+      prisma.revokedSession.create({
+        data: {
+          tokenHash,
+          userId: user.id,
+          expiresAt: new Date(Date.now() + 3600_000),
+        },
+      })
+    ).rejects.toMatchObject({ code: 'P2002' });
+  });
 });

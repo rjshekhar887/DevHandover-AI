@@ -1,7 +1,27 @@
+import { createHash } from 'node:crypto';
 import { CookieOptions, Request, Response } from 'express';
 import { config, isProduction } from '../config';
 
 export const SESSION_COOKIE_NAME = 'devhandover_session';
+
+export function hashSessionToken(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+export function extractRequestToken(req: Request): { token?: string; viaCookie: boolean } {
+  const authorization = req.header('authorization');
+  if (authorization?.startsWith('Bearer ')) {
+    const value = authorization.slice(7).trim();
+    return { token: value || undefined, viaCookie: false };
+  }
+
+  const cookieToken = readCookieValue(req, SESSION_COOKIE_NAME);
+  if (cookieToken) {
+    return { token: cookieToken, viaCookie: true };
+  }
+
+  return { token: undefined, viaCookie: false };
+}
 
 export function getAllowedCorsOrigins(): string[] {
   return (config.CORS_ORIGIN || '')
@@ -11,16 +31,20 @@ export function getAllowedCorsOrigins(): string[] {
 }
 
 /**
- * Cookie settings for Vercel frontend + Render backend:
- * - Production (cross-site HTTPS): HttpOnly, Secure, SameSite=None
- * - Development / test (localhost): HttpOnly, SameSite=Lax
+ * Cookie settings:
+ * - Same-origin proxy (e.g. Vercel rewrite /api/* -> Render) or same-site custom domain:
+ *   HttpOnly, Secure (in prod), SameSite=Lax (immune to third-party cookie blocking).
+ * - Cross-site HTTPS fallback (no proxy / different eTLD+1):
+ *   HttpOnly, Secure, SameSite=None.
  */
 export function getSessionCookieOptions(): CookieOptions {
+  const sameSiteMode = config.COOKIE_SAME_SITE || (isProduction ? 'none' : 'lax');
   return {
     httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? 'none' : 'lax',
+    secure: isProduction || sameSiteMode === 'none',
+    sameSite: sameSiteMode,
     path: '/',
+    ...(config.COOKIE_DOMAIN ? { domain: config.COOKIE_DOMAIN } : {}),
   };
 }
 

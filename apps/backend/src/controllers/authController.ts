@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Request, Response } from 'express';
-import jwt, { SignOptions } from 'jsonwebtoken';
+import jwt, { JwtPayload, SignOptions } from 'jsonwebtoken';
 import { config, isDemoMode, isProduction } from '../config';
 import { prisma } from '../prisma/client';
 import { asyncHandler } from '../middleware/errorHandler';
 import { ForbiddenError, InternalServerError, NotFoundError } from '../utils/errors';
 import {
   clearSessionCookie,
+  extractRequestToken,
+  hashSessionToken,
   resolveSafeRedirectUri,
   setSessionCookie,
 } from '../utils/cookies';
@@ -142,9 +144,38 @@ export const getCurrentUser = asyncHandler(async (req: Request, res: Response): 
 
 /**
  * POST /api/v1/auth/logout
- * Clears the HttpOnly application session cookie.
+ * Revokes the active session server-side in PostgreSQL and clears the HttpOnly cookie.
  */
-export const logout = asyncHandler(async (_req: Request, res: Response): Promise<void> => {
+export const logout = asyncHandler(async (req: Request, res: Response): Promise<void> => {
+  const { token } = extractRequestToken(req);
+
+  if (token && config.JWT_SECRET) {
+    try {
+      const payload = jwt.verify(token, config.JWT_SECRET) as JwtPayload;
+      const expiresAt = typeof payload.exp === 'number'
+        ? new Date(payload.exp * 1000)
+        : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      const userId = typeof payload.sub === 'string' ? payload.sub : null;
+
+      await prisma.revokedSession.upsert({
+        where: { tokenHash: hashSessionToken(token) },
+        update: { revokedAt: new Date() },
+        create: {
+          tokenHash: hashSessionToken(token),
+          userId,
+          expiresAt,
+        },
+      });
+
+      // Best-effort cleanup of already-expired revocations.
+      void prisma.revokedSession.deleteMany({
+        where: { expiresAt: { lt: new Date() } },
+      }).catch(() => undefined);
+    } catch {
+      // Token invalid or already expired; still clear the cookie.
+    }
+  }
+
   clearSessionCookie(res);
   res.json({
     success: true,

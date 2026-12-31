@@ -55,6 +55,7 @@ import {
   generateOAuthState,
   buildOAuthUrl,
   resolveGitHubToken,
+  shouldPreserveExistingToken,
   upsertGitHubConnection,
   deleteGitHubConnection,
 } from './githubService';
@@ -178,6 +179,14 @@ describe('GitHub Service', () => {
 
       await expect(deleteGitHubConnection(userId)).rejects.toThrow('synthetic clear failure');
       expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves higher-permission repo token when signing in with minimal scopes', () => {
+      expect(shouldPreserveExistingToken('repo read:user user:email', 'read:user user:email', null)).toBe(true);
+      expect(shouldPreserveExistingToken('repo,read:user,user:email', 'read:user user:email', null)).toBe(true);
+      expect(shouldPreserveExistingToken('read:user user:email', 'read:user user:email', null)).toBe(false);
+      expect(shouldPreserveExistingToken('read:user user:email', 'repo read:user user:email', null)).toBe(false);
+      expect(shouldPreserveExistingToken('repo read:user user:email', 'read:user user:email', new Date())).toBe(false);
     });
   });
 });

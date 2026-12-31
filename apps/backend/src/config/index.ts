@@ -32,9 +32,11 @@ export const envSchema = z.object({
   // Database
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
 
-  // CORS
+  // CORS & Cookies
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
   CORS_CREDENTIALS: envBoolean(true),
+  COOKIE_SAME_SITE: z.enum(['lax', 'strict', 'none']).optional(),
+  COOKIE_DOMAIN: z.string().optional(),
 
   // Demo Mode - development/test only; strictly forbidden in production
   DEMO_MODE: envBoolean(false),

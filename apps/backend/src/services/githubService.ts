@@ -172,9 +172,40 @@ export async function fetchGitHubEmails(accessToken: string): Promise<Array<{ em
   return response.json() as Promise<Array<{ email: string; primary: boolean; verified: boolean }>>;
 }
 
+function parseOAuthScopes(scope?: string | null): Set<string> {
+  if (!scope) return new Set();
+  return new Set(
+    scope
+      .split(/[\s,]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+}
+
+/**
+ * Returns true when the existing stored token holds permissions NOT included
+ * in the incoming login token (e.g. existing "repo" token vs minimal
+ * "read:user user:email" sign-in token), so login never silently downgrades it.
+ */
+export function shouldPreserveExistingToken(
+  existingScope: string | null | undefined,
+  incomingScope: string | null | undefined,
+  disconnectedAt: Date | null | undefined
+): boolean {
+  if (disconnectedAt) return false;
+  const existing = parseOAuthScopes(existingScope);
+  if (existing.size === 0) return false;
+  const incoming = parseOAuthScopes(incomingScope);
+  for (const s of existing) {
+    if (!incoming.has(s)) return true;
+  }
+  return false;
+}
+
 /**
  * Sign in (or register) a platform user strictly by stable GitHub user ID.
  * Never automatically merges with an existing account solely by matching email.
+ * Never downgrades an existing higher-scope repository token during minimal sign-in.
  */
 export async function findOrCreateUserByGitHubIdentity(
   githubUser: GitHubUser,
@@ -196,6 +227,11 @@ export async function findOrCreateUserByGitHubIdentity(
     });
 
     if (existingConnection) {
+      const keepExistingToken = shouldPreserveExistingToken(
+        existingConnection.scope,
+        scope,
+        existingConnection.disconnectedAt
+      );
       await tx.gitHubConnection.update({
         where: { id: existingConnection.id },
         data: {
@@ -203,8 +239,7 @@ export async function findOrCreateUserByGitHubIdentity(
           name: githubUser.name,
           email: verifiedEmail ?? githubUser.email,
           avatarUrl: githubUser.avatar_url,
-          accessToken: encryptedToken,
-          scope,
+          ...(keepExistingToken ? {} : { accessToken: encryptedToken, scope }),
           connectedAt: new Date(),
           disconnectedAt: null,
         },
@@ -218,6 +253,14 @@ export async function findOrCreateUserByGitHubIdentity(
     });
 
     if (existingUserByGitHubId) {
+      const existingUserConn = await tx.gitHubConnection.findUnique({
+        where: { userId: existingUserByGitHubId.id },
+        select: { id: true, scope: true, disconnectedAt: true },
+      });
+      const keepExistingToken = existingUserConn
+        ? shouldPreserveExistingToken(existingUserConn.scope, scope, existingUserConn.disconnectedAt)
+        : false;
+
       await tx.gitHubConnection.upsert({
         where: { userId: existingUserByGitHubId.id },
         update: {
@@ -226,8 +269,7 @@ export async function findOrCreateUserByGitHubIdentity(
           name: githubUser.name,
           email: verifiedEmail ?? githubUser.email,
           avatarUrl: githubUser.avatar_url,
-          accessToken: encryptedToken,
-          scope,
+          ...(keepExistingToken ? {} : { accessToken: encryptedToken, scope }),
           tokenType: 'bearer',
           connectedAt: new Date(),
           disconnectedAt: null,

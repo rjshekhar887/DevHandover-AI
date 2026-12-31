@@ -31,8 +31,23 @@ model User {
   approvedDocs  HandoverDocument[] @relation("DocumentApprover")
   githubConnection GitHubConnection?
   oauthStates   OAuthState[]
+  revokedSessions RevokedSession[]
 
   @@map("users")
+}
+
+model RevokedSession {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String?
+  expiresAt DateTime
+  revokedAt DateTime @default(now())
+
+  user      User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("revoked_sessions")
 }
 
 model OAuthState {

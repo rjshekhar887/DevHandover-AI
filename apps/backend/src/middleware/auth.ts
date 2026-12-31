@@ -1,11 +1,12 @@
 import { NextFunction, Request, Response } from 'express';
 import jwt, { JwtPayload } from 'jsonwebtoken';
 import { config } from '../config';
+import { prisma } from '../prisma/client';
 import { ForbiddenError, UnauthorizedError } from '../utils/errors';
 import {
+  extractRequestToken,
   getAllowedCorsOrigins,
-  readCookieValue,
-  SESSION_COOKIE_NAME,
+  hashSessionToken,
 } from '../utils/cookies';
 
 export interface AuthenticatedUser {
@@ -52,20 +53,8 @@ const isAllowedCsrfOrigin = (req: Request): boolean => {
   return false;
 };
 
-export const requireAuth = (req: Request, _res: Response, next: NextFunction): void => {
-  const authorization = req.header('authorization');
-  let token: string | undefined;
-  let viaCookie = false;
-
-  if (authorization?.startsWith('Bearer ')) {
-    token = authorization.slice(7).trim();
-  } else {
-    const cookieToken = readCookieValue(req, SESSION_COOKIE_NAME);
-    if (cookieToken) {
-      token = cookieToken;
-      viaCookie = true;
-    }
-  }
+export const requireAuth = async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
+  const { token, viaCookie } = extractRequestToken(req);
 
   if (!token) {
     next(new UnauthorizedError('Authentication is required'));
@@ -82,6 +71,17 @@ export const requireAuth = (req: Request, _res: Response, next: NextFunction): v
     const payload = jwt.verify(token, getJwtSecret()) as JwtPayload;
     if (typeof payload.sub !== 'string' || typeof payload.email !== 'string') {
       throw new UnauthorizedError('Invalid authentication token');
+    }
+
+    // Check persistent server-side revocation list (multi-instance safe).
+    if (prisma.revokedSession?.findUnique) {
+      const revoked = await prisma.revokedSession.findUnique({
+        where: { tokenHash: hashSessionToken(token) },
+        select: { id: true },
+      });
+      if (revoked) {
+        throw new UnauthorizedError('Session has been revoked');
+      }
     }
 
     req.user = {
