@@ -1,5 +1,7 @@
 # Production Authentication Setup (Vercel + Render)
 
+Requires **Node.js 24 LTS (`>=24.15.0 <25`)** across local development, CI, and Docker build/runtime images.
+
 DevHandover AI uses **GitHub OAuth** with **HttpOnly signed session cookies** when `DEMO_MODE=false` (enforced in production).
 
 ## Required Credentials & Environment Variables
