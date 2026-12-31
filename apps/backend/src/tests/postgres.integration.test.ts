@@ -656,4 +656,63 @@ describePg('PostgreSQL integration: tenant isolation, constraints, OAuth state &
       })
     ).rejects.toMatchObject({ code: 'P2002' });
   });
+
+  it('blocks a resumed stale ingestion worker from overwriting FAILED back to COMPLETED at the DB write boundary', async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const now = new Date();
+    const staleTime = new Date(now.getTime() - 20 * 60 * 1000);
+    const user = await prisma.user.create({
+      data: { email: `pg-stale-wb-${suffix}@example.test`, name: 'Stale WB User' },
+    });
+    const project = await prisma.project.create({
+      data: { name: `Stale WB Project ${suffix}`, ownerId: user.id },
+    });
+    const repo = await prisma.repository.create({
+      data: {
+        githubId: `stale-wb-${suffix}`,
+        name: `stale-wb-${suffix}`,
+        fullName: `acme/stale-wb-${suffix}`,
+        url: `https://github.com/acme/stale-wb-${suffix}`,
+        cloneUrl: `https://github.com/acme/stale-wb-${suffix}.git`,
+        githubCreatedAt: now,
+        githubUpdatedAt: now,
+        projectId: project.id,
+      },
+    });
+
+    const stalledJob = await prisma.repositoryIngestion.create({
+      data: {
+        repositoryId: repo.id,
+        status: 'PROCESSING',
+        startedAt: staleTime,
+        lastHeartbeatAt: staleTime,
+      },
+    });
+
+    // Recovery transitions the stalled job to FAILED.
+    const recovered = await recoverStaleIngestions(15 * 60 * 1000, repo.id, prisma);
+    expect(recovered).toBe(1);
+
+    // Worker B starts a fresh PROCESSING ingestion for the same repo.
+    const replacementJob = await prisma.repositoryIngestion.create({
+      data: { repositoryId: repo.id, status: 'PROCESSING', startedAt: now, lastHeartbeatAt: now },
+    });
+
+    // Resumed stalled Worker A attempts the guarded write-boundary heartbeat and completion update.
+    const staleHeartbeat = await prisma.repositoryIngestion.updateMany({
+      where: { id: stalledJob.id, status: { in: ['PENDING', 'PROCESSING'] } },
+      data: { processedFiles: 99, lastHeartbeatAt: new Date() },
+    });
+    const staleComplete = await prisma.repositoryIngestion.updateMany({
+      where: { id: stalledJob.id, status: { in: ['PENDING', 'PROCESSING'] } },
+      data: { status: 'COMPLETED', completedAt: new Date(), processedFiles: 99 },
+    });
+
+    expect(staleHeartbeat.count).toBe(0);
+    expect(staleComplete.count).toBe(0);
+
+    // Database confirms stalled job remains FAILED and replacement job remains PROCESSING.
+    expect((await prisma.repositoryIngestion.findUniqueOrThrow({ where: { id: stalledJob.id } })).status).toBe('FAILED');
+    expect((await prisma.repositoryIngestion.findUniqueOrThrow({ where: { id: replacementJob.id } })).status).toBe('PROCESSING');
+  });
 });

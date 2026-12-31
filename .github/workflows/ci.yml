@@ -54,6 +54,10 @@ jobs:
 
       - run: npm test --workspace=apps/frontend
 
+      - run: npx --workspace=apps/frontend playwright install --with-deps chromium
+
+      - run: npm run test:e2e --workspace=apps/frontend
+
       - run: npm run build --workspace=apps/backend
 
       - run: npm run build --workspace=apps/frontend

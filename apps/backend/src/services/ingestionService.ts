@@ -474,15 +474,19 @@ async function processIngestion(
           processedFiles++;
           processedSize += fileContent.size;
 
-          // Update progress & heartbeat so live workers are never mistaken for crashed jobs
-          await prisma.repositoryIngestion.update({
-            where: { id: ingestionId },
+          // Guarded heartbeat & progress update: stop immediately if recovered/failed.
+          const progressUpdate = await prisma.repositoryIngestion.updateMany({
+            where: { id: ingestionId, status: { in: ['PENDING', 'PROCESSING'] } },
             data: {
               processedFiles,
               processedSize,
               lastHeartbeatAt: new Date(),
             },
           });
+          if (progressUpdate.count !== 1) {
+            logger.warn('Ingestion worker aborted because job is no longer active', { ingestionId });
+            return;
+          }
         } catch (fileError) {
           logger.warn('Failed to process file', { path: file.path, error: fileError });
           // Continue with other files
@@ -490,9 +494,9 @@ async function processIngestion(
       }
     }
 
-    // Mark as completed
-    await prisma.repositoryIngestion.update({
-      where: { id: ingestionId },
+    // Atomic completion guard: never overwrite FAILED (recovered) back to COMPLETED.
+    const completion = await prisma.repositoryIngestion.updateMany({
+      where: { id: ingestionId, status: { in: ['PENDING', 'PROCESSING'] } },
       data: {
         status: 'COMPLETED',
         completedAt: new Date(),
@@ -500,6 +504,10 @@ async function processIngestion(
         processedSize,
       },
     });
+    if (completion.count !== 1) {
+      logger.warn('Ingestion worker completion rejected because job is no longer active', { ingestionId });
+      return;
+    }
 
     logger.info('Ingestion completed', { ingestionId, processedFiles });
   } catch (error) {
@@ -509,8 +517,8 @@ async function processIngestion(
       message: error instanceof Error ? error.message : 'Unknown error',
     });
 
-    await prisma.repositoryIngestion.update({
-      where: { id: ingestionId },
+    await prisma.repositoryIngestion.updateMany({
+      where: { id: ingestionId, status: { in: ['PENDING', 'PROCESSING'] } },
       data: {
         status: 'FAILED',
         error: error instanceof Error ? error.message : 'Unknown error',
