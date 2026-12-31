@@ -8,26 +8,38 @@ import { logger } from '../utils/logger';
 export async function cleanupExpiredAuthRecords(now = new Date()): Promise<{
   deletedOAuthStates: number;
   deletedRevokedSessions: number;
+  deletedRateLimitBuckets: number;
+  deletedOperationLocks: number;
 }> {
-  const [oauthResult, revokedResult] = await Promise.all([
+  const [oauthResult, revokedResult, rateLimitResult, lockResult] = await Promise.all([
     prisma.oAuthState.deleteMany({
       where: { expiresAt: { lt: now } },
     }),
     prisma.revokedSession.deleteMany({
       where: { expiresAt: { lt: now } },
     }),
+    prisma.rateLimitBucket.deleteMany({
+      where: { resetAt: { lt: now } },
+    }),
+    prisma.operationLock.deleteMany({
+      where: { expiresAt: { lt: now } },
+    }),
   ]);
 
-  if (oauthResult.count > 0 || revokedResult.count > 0) {
-    logger.info('Cleaned up expired auth records', {
+  if (oauthResult.count > 0 || revokedResult.count > 0 || rateLimitResult.count > 0 || lockResult.count > 0) {
+    logger.info('Cleaned up expired auth and reliability records', {
       deletedOAuthStates: oauthResult.count,
       deletedRevokedSessions: revokedResult.count,
+      deletedRateLimitBuckets: rateLimitResult.count,
+      deletedOperationLocks: lockResult.count,
     });
   }
 
   return {
     deletedOAuthStates: oauthResult.count,
     deletedRevokedSessions: revokedResult.count,
+    deletedRateLimitBuckets: rateLimitResult.count,
+    deletedOperationLocks: lockResult.count,
   };
 }
 

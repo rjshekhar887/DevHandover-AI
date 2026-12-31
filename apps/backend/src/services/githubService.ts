@@ -8,7 +8,7 @@ import { prisma } from '../prisma/client';
 import { logger } from '../utils/logger';
 import { UnauthorizedError, BadRequestError, ConflictError, ServiceUnavailableError, InternalServerError } from '../utils/errors';
 import { encryptOAuthToken, decryptOAuthToken } from '../utils/tokenEncryption';
-import { fetchWithTimeoutAndRetry } from '../utils/http';
+import { fetchAndConsumeWithTimeoutAndRetry } from '../utils/http';
 
 // Types
 export interface GitHubTokenResponse {
@@ -525,29 +525,29 @@ export async function fetchRepository(
   owner: string,
   repo: string
 ): Promise<GitHubRepository> {
-  const response = await fetchWithTimeoutAndRetry(
+  return fetchAndConsumeWithTimeoutAndRetry(
     `https://api.github.com/repos/${owner}/${repo}`,
     { headers: buildGitHubHeaders(accessToken) },
+    async (response) => {
+      if (!response.ok) {
+        if (response.status === 404) {
+          throw new BadRequestError('Repository not found');
+        }
+        if (response.status === 401) {
+          throw new UnauthorizedError('Invalid or expired GitHub access token');
+        }
+        if (response.status === 403) {
+          const resetTime = response.headers.get('X-RateLimit-Reset');
+          throw new ServiceUnavailableError('GitHub API rate limit exceeded', {
+            resetTime: resetTime ? parseInt(resetTime, 10) * 1000 : undefined,
+          });
+        }
+        throw new ServiceUnavailableError('Failed to fetch repository');
+      }
+      return response.json() as Promise<GitHubRepository>;
+    },
     { timeoutMs: config.GITHUB_REQUEST_TIMEOUT_MS, retries: 2 }
   );
-
-  if (!response.ok) {
-    if (response.status === 404) {
-      throw new BadRequestError('Repository not found');
-    }
-    if (response.status === 401) {
-      throw new UnauthorizedError('Invalid or expired GitHub access token');
-    }
-    if (response.status === 403) {
-      const resetTime = response.headers.get('X-RateLimit-Reset');
-      throw new ServiceUnavailableError('GitHub API rate limit exceeded', {
-        resetTime: resetTime ? parseInt(resetTime, 10) * 1000 : undefined,
-      });
-    }
-    throw new ServiceUnavailableError('Failed to fetch repository');
-  }
-
-  return response.json() as Promise<GitHubRepository>;
 }
 
 /**
@@ -563,29 +563,29 @@ export async function fetchRepositoryTree(
   const params = new URLSearchParams();
   if (recursive) params.append('recursive', '1');
 
-  const response = await fetchWithTimeoutAndRetry(
+  return fetchAndConsumeWithTimeoutAndRetry(
     `https://api.github.com/repos/${owner}/${repo}/git/trees/${branch}?${params}`,
     { headers: buildGitHubHeaders(accessToken) },
+    async (response) => {
+      if (!response.ok) {
+        if (response.status === 404) {
+          throw new BadRequestError('Repository or branch not found');
+        }
+        if (response.status === 401) {
+          throw new UnauthorizedError('Invalid or expired GitHub access token');
+        }
+        if (response.status === 403) {
+          const resetTime = response.headers.get('X-RateLimit-Reset');
+          throw new ServiceUnavailableError('GitHub API rate limit exceeded', {
+            resetTime: resetTime ? parseInt(resetTime, 10) * 1000 : undefined,
+          });
+        }
+        throw new ServiceUnavailableError('Failed to fetch repository tree');
+      }
+      return response.json() as Promise<GitHubTreeResponse>;
+    },
     { timeoutMs: config.GITHUB_REQUEST_TIMEOUT_MS, retries: 2 }
   );
-
-  if (!response.ok) {
-    if (response.status === 404) {
-      throw new BadRequestError('Repository or branch not found');
-    }
-    if (response.status === 401) {
-      throw new UnauthorizedError('Invalid or expired GitHub access token');
-    }
-    if (response.status === 403) {
-      const resetTime = response.headers.get('X-RateLimit-Reset');
-      throw new ServiceUnavailableError('GitHub API rate limit exceeded', {
-        resetTime: resetTime ? parseInt(resetTime, 10) * 1000 : undefined,
-      });
-    }
-    throw new ServiceUnavailableError('Failed to fetch repository tree');
-  }
-
-  return response.json() as Promise<GitHubTreeResponse>;
 }
 
 /**
@@ -599,27 +599,27 @@ export async function fetchFileContent(
   branch: string = 'main'
 ): Promise<GitHubFileContent> {
   const encodedPath = path.split('/').map(encodeURIComponent).join('/');
-  const response = await fetchWithTimeoutAndRetry(
+  return fetchAndConsumeWithTimeoutAndRetry(
     `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`,
     { headers: buildGitHubHeaders(accessToken) },
+    async (response) => {
+      if (!response.ok) {
+        if (response.status === 404) {
+          throw new BadRequestError('File not found');
+        }
+        if (response.status === 401) {
+          throw new UnauthorizedError('Invalid or expired GitHub access token');
+        }
+        if (response.status === 403) {
+          const resetTime = response.headers.get('X-RateLimit-Reset');
+          throw new ServiceUnavailableError('GitHub API rate limit exceeded', {
+            resetTime: resetTime ? parseInt(resetTime, 10) * 1000 : undefined,
+          });
+        }
+        throw new ServiceUnavailableError('Failed to fetch file content');
+      }
+      return response.json() as Promise<GitHubFileContent>;
+    },
     { timeoutMs: config.GITHUB_REQUEST_TIMEOUT_MS, retries: 2 }
   );
-
-  if (!response.ok) {
-    if (response.status === 404) {
-      throw new BadRequestError('File not found');
-    }
-    if (response.status === 401) {
-      throw new UnauthorizedError('Invalid or expired GitHub access token');
-    }
-    if (response.status === 403) {
-      const resetTime = response.headers.get('X-RateLimit-Reset');
-      throw new ServiceUnavailableError('GitHub API rate limit exceeded', {
-        resetTime: resetTime ? parseInt(resetTime, 10) * 1000 : undefined,
-      });
-    }
-    throw new ServiceUnavailableError('Failed to fetch file content');
-  }
-
-  return response.json() as Promise<GitHubFileContent>;
 }

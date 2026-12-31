@@ -6,6 +6,7 @@ vi.mock('../config', () => ({
   config: {
     LOG_LEVEL: 'error',
     RATE_LIMIT_ENABLED: true,
+    RATE_LIMIT_STORE: 'memory',
     AUTH_RATE_LIMIT_MAX: 20,
     API_RATE_LIMIT_MAX: 200,
     EXPENSIVE_RATE_LIMIT_MAX: 15,
@@ -14,6 +15,7 @@ vi.mock('../config', () => ({
   isProduction: false,
   isTest: true,
 }));
+vi.mock('../prisma/client', () => ({ prisma: {} }));
 
 import { createRateLimiter, InMemoryRateLimitStore } from './rateLimit';
 import { errorHandler } from './errorHandler';

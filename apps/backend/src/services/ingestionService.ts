@@ -314,14 +314,23 @@ export async function startRepositoryIngestion(
     throw new ConflictError('An ingestion is already in progress for this repository');
   }
 
-  // Create ingestion record
-  const ingestion = await prisma.repositoryIngestion.create({
-    data: {
-      repositoryId,
-      status: 'PROCESSING',
-      startedAt: new Date(),
-    },
-  });
+  // Create ingestion record atomically; PostgreSQL partial unique index
+  // (repository_ingestions_active_unique_idx) rejects duplicate active jobs across instances.
+  let ingestion;
+  try {
+    ingestion = await prisma.repositoryIngestion.create({
+      data: {
+        repositoryId,
+        status: 'PROCESSING',
+        startedAt: new Date(),
+      },
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      throw new ConflictError('An ingestion is already in progress for this repository');
+    }
+    throw error;
+  }
 
   // Start ingestion asynchronously
   processIngestion(ingestion.id, accessToken, owner, repo, branch).catch(error => {

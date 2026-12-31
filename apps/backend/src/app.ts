@@ -11,6 +11,7 @@ import { config, isDevelopment } from './config';
 import { logger, logHttp } from './utils/logger';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { apiRateLimiter } from './middleware/rateLimit';
+import { attachUserIfPresent } from './middleware/auth';
 import { getAllowedCorsOrigins } from './utils/cookies';
 import healthRoutes from './routes/healthRoutes';
 import projectRoutes from './routes/projectRoutes';
@@ -57,8 +58,8 @@ const apiPrefix = config.API_PREFIX;
 // Health routes (no version prefix for monitoring)
 app.use('/', healthRoutes);
 
-// API routes with general rate limiting
-app.use(apiPrefix, apiRateLimiter);
+// Populate req.user when a valid token is present so apiRateLimiter keys by userId.
+app.use(apiPrefix, attachUserIfPresent, apiRateLimiter);
 app.use(`${apiPrefix}/auth`, authRoutes);
 app.use(`${apiPrefix}/projects`, projectRoutes);
 app.use(`${apiPrefix}/github`, githubRoutes);

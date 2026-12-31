@@ -9,6 +9,7 @@ const { configState, prismaMock } = vi.hoisted(() => ({
       JWT_SECRET: 'auth-controller-test-secret',
       JWT_EXPIRES_IN: '1h',
       DEMO_USER_EMAIL: 'demo@devhandover.ai',
+      RATE_LIMIT_ENABLED: false,
     },
     isDemoMode: true,
     isProduction: false,

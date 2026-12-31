@@ -62,6 +62,7 @@ const { oauthStates, revokedTokens, prismaMock, githubServiceMock, configState }
       GITHUB_CALLBACK_URL: 'http://localhost:3000/api/v1/github/callback',
       CORS_ORIGIN: 'http://localhost:5173',
       API_PREFIX: '/api/v1',
+      RATE_LIMIT_ENABLED: false,
     },
     isDemoMode: false,
     isProduction: false,

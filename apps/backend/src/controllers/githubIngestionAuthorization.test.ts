@@ -40,7 +40,7 @@ const PROJECT_B = `c${'q'.repeat(23)}2`;
 const REPOSITORY_ID = `c${'r'.repeat(23)}3`;
 
 vi.mock('../config', () => ({
-  config: { JWT_SECRET: 'github-ingestion-route-test-secret' },
+  config: { JWT_SECRET: 'github-ingestion-route-test-secret', RATE_LIMIT_ENABLED: false },
   isDevelopment: false,
   isProduction: false,
   isTest: true,

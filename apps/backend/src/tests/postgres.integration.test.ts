@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PrismaClient } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
 import { decryptOAuthToken, encryptOAuthToken, isEncryptedToken } from '../utils/tokenEncryption';
+import { acquireDistributedLock, releaseDistributedLock } from '../utils/concurrency';
 
 const TEST_DB_URL = process.env.TEST_DATABASE_URL;
 const describePg = TEST_DB_URL ? describe : describe.skip;
@@ -418,5 +419,127 @@ describePg('PostgreSQL integration: tenant isolation, constraints, OAuth state &
     expect(await prisma.oAuthState.findUnique({ where: { id: activeOAuth.id } })).not.toBeNull();
     expect(await prisma.revokedSession.findUnique({ where: { id: expiredRev.id } })).toBeNull();
     expect(await prisma.revokedSession.findUnique({ where: { id: activeRev.id } })).not.toBeNull();
+  });
+
+  it('enforces shared rate-limit buckets atomically across separate PrismaClient instances', async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const key = `api:user:shared-${suffix}`;
+    const nextResetAt = new Date(Date.now() + 60_000);
+    const clientA = new PrismaClient({ datasources: { db: { url: TEST_DB_URL } } });
+    const clientB = new PrismaClient({ datasources: { db: { url: TEST_DB_URL } } });
+
+    try {
+      const hit = async (client: PrismaClient) => {
+        const now = new Date();
+        const rows = await client.$queryRaw<Array<{ count: number; resetAt: Date }>>`
+          INSERT INTO "rate_limit_buckets" ("key", "count", "resetAt")
+          VALUES (${key}, 1, ${nextResetAt})
+          ON CONFLICT ("key") DO UPDATE SET
+            "count" = CASE
+              WHEN "rate_limit_buckets"."resetAt" <= ${now} THEN 1
+              ELSE "rate_limit_buckets"."count" + 1
+            END,
+            "resetAt" = CASE
+              WHEN "rate_limit_buckets"."resetAt" <= ${now} THEN ${nextResetAt}
+              ELSE "rate_limit_buckets"."resetAt"
+            END
+          RETURNING "count", "resetAt"
+        `;
+        return Number(rows[0].count);
+      };
+
+      const counts = (await Promise.all([hit(clientA), hit(clientB), hit(clientA)])).sort((a, b) => a - b);
+      expect(counts).toEqual([1, 2, 3]);
+    } finally {
+      await Promise.all([clientA.$disconnect(), clientB.$disconnect()]);
+    }
+  });
+
+  it('enforces cross-instance distributed locks with safe owner release and expired lease recovery', async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const key = `analyze:proj-${suffix}`;
+    const clientA = new PrismaClient({ datasources: { db: { url: TEST_DB_URL } } });
+    const clientB = new PrismaClient({ datasources: { db: { url: TEST_DB_URL } } });
+
+    try {
+      const [lockA, lockB] = await Promise.all([
+        acquireDistributedLock(key, 60_000, clientA),
+        acquireDistributedLock(key, 60_000, clientB),
+      ]);
+      expect(Number(lockA.acquired) + Number(lockB.acquired)).toBe(1);
+
+      const winner = lockA.acquired ? { client: clientA, token: lockA.ownerToken } : { client: clientB, token: lockB.ownerToken };
+      const loser = lockA.acquired ? { client: clientB, token: lockB.ownerToken } : { client: clientA, token: lockA.ownerToken };
+
+      // Wrong owner token cannot release winner's active lock.
+      expect(await releaseDistributedLock(key, loser.token, loser.client)).toBe(false);
+      expect((await acquireDistributedLock(key, 60_000, loser.client)).acquired).toBe(false);
+
+      // Winner releases safely.
+      expect(await releaseDistributedLock(key, winner.token, winner.client)).toBe(true);
+
+      // Simulate crashed instance leaving an expired lease -> recovery succeeds.
+      await clientA.operationLock.create({
+        data: {
+          key: `${key}-stale`,
+          ownerToken: 'crashed-owner',
+          expiresAt: new Date(Date.now() - 10_000),
+        },
+      });
+      const recovered = await acquireDistributedLock(`${key}-stale`, 60_000, clientB);
+      expect(recovered.acquired).toBe(true);
+      await releaseDistributedLock(`${key}-stale`, recovered.ownerToken, clientB);
+    } finally {
+      await Promise.all([clientA.$disconnect(), clientB.$disconnect()]);
+    }
+  });
+
+  it('prevents duplicate concurrent active ingestions across separate instances via partial unique index', async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const now = new Date();
+    const user = await prisma.user.create({
+      data: { email: `pg-ing-${suffix}@example.test`, name: 'Ingestion User' },
+    });
+    const project = await prisma.project.create({
+      data: { name: `Ing Project ${suffix}`, ownerId: user.id },
+    });
+    const repo = await prisma.repository.create({
+      data: {
+        githubId: `ing-${suffix}`,
+        name: `ing-${suffix}`,
+        fullName: `acme/ing-${suffix}`,
+        url: `https://github.com/acme/ing-${suffix}`,
+        cloneUrl: `https://github.com/acme/ing-${suffix}.git`,
+        githubCreatedAt: now,
+        githubUpdatedAt: now,
+        projectId: project.id,
+      },
+    });
+
+    const clientA = new PrismaClient({ datasources: { db: { url: TEST_DB_URL } } });
+    const clientB = new PrismaClient({ datasources: { db: { url: TEST_DB_URL } } });
+    try {
+      const results = await Promise.allSettled([
+        clientA.repositoryIngestion.create({ data: { repositoryId: repo.id, status: 'PROCESSING', startedAt: now } }),
+        clientB.repositoryIngestion.create({ data: { repositoryId: repo.id, status: 'PROCESSING', startedAt: now } }),
+      ]);
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter((r) => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+
+      // Once marked FAILED/COMPLETED, a subsequent ingestion is allowed.
+      const winnerId = (fulfilled[0] as PromiseFulfilledResult<{ id: string }>).value.id;
+      await clientA.repositoryIngestion.update({
+        where: { id: winnerId },
+        data: { status: 'FAILED', error: 'timeout', completedAt: new Date() },
+      });
+      const retry = await clientB.repositoryIngestion.create({
+        data: { repositoryId: repo.id, status: 'PROCESSING', startedAt: new Date() },
+      });
+      expect(retry.status).toBe('PROCESSING');
+    } finally {
+      await Promise.all([clientA.$disconnect(), clientB.$disconnect()]);
+    }
   });
 });

@@ -53,6 +53,34 @@ const isAllowedCsrfOrigin = (req: Request): boolean => {
   return false;
 };
 
+/**
+ * Best-effort user extraction so API rate limiting can key by authenticated
+ * userId when a valid token is present. Never rejects requests; requireAuth
+ * remains responsible for enforcing authentication and revocation.
+ */
+export const attachUserIfPresent = (req: Request, _res: Response, next: NextFunction): void => {
+  const { token } = extractRequestToken(req);
+  if (!token || !config.JWT_SECRET) {
+    next();
+    return;
+  }
+
+  try {
+    const payload = jwt.verify(token, config.JWT_SECRET) as JwtPayload;
+    if (typeof payload.sub === 'string' && typeof payload.email === 'string') {
+      req.user = {
+        id: payload.sub,
+        email: payload.email,
+        name: typeof payload.name === 'string' ? payload.name : undefined,
+      };
+    }
+  } catch {
+    // Ignore invalid/expired tokens here; requireAuth handles rejection.
+  }
+
+  next();
+};
+
 export const requireAuth = async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
   const { token, viaCookie } = extractRequestToken(req);
 

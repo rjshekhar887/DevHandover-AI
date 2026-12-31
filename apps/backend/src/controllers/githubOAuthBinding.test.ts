@@ -55,6 +55,7 @@ vi.mock('../config', () => ({
     GITHUB_CLIENT_SECRET: 'test-client-secret',
     CORS_ORIGIN: 'http://localhost:5173',
     API_PREFIX: '/api/v1',
+    RATE_LIMIT_ENABLED: false,
   },
   isProduction: false,
   isDevelopment: false,

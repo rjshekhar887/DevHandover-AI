@@ -17,12 +17,16 @@ const { prismaMock } = vi.hoisted(() => ({
       findUnique: vi.fn(),
       findMany: vi.fn(),
     },
+    operationLock: {
+      deleteMany: vi.fn(),
+    },
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(),
   },
 }));
 
 vi.mock('../config', () => ({
-  config: { JWT_SECRET: 'project-route-test-secret' },
+  config: { JWT_SECRET: 'project-route-test-secret', RATE_LIMIT_ENABLED: false, OPERATION_LOCK_TTL_MS: 60_000 },
   isDevelopment: false,
   isProduction: false,
   isTest: true,
@@ -161,6 +165,8 @@ describe('Project route authorization', () => {
     createdProjectNumber = 0;
     vi.clearAllMocks();
 
+    prismaMock.$queryRaw.mockImplementation(async (_strings: unknown, _key: string, ownerToken: string) => [{ ownerToken }]);
+    prismaMock.operationLock.deleteMany.mockResolvedValue({ count: 1 });
     prismaMock.$transaction.mockImplementation(async (callback: (tx: typeof prismaMock) => Promise<unknown>) =>
       callback(prismaMock)
     );

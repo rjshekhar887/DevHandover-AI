@@ -34,3 +34,14 @@ DevHandover AI uses **GitHub OAuth** with **HttpOnly signed session cookies** wh
 - **CSRF defense:** OAuth callbacks validate a persistent, expiring, single-use SHA-256-hashed `OAuthState` bound to its `intent` (`LOGIN` vs `LINK`) and the HttpOnly browser-binding cookie. Cookie-authenticated state-changing requests (`POST`, `PATCH`, `PUT`, `DELETE`) verify the `Origin`/`Referer` header against `CORS_ORIGIN`.
 - **Account identity & scope preservation:** Sign-in uses minimal identity scope (`read:user user:email`) and identifies users strictly by stable GitHub user ID (`githubId`). Existing accounts are never auto-merged by matching email; linking (`GET /api/v1/github/auth`) requires an active session and rejects GitHub IDs already linked to another user. Re-signing in with minimal identity scopes **never** overwrites an existing higher-permission (e.g. `repo`-scoped) token.
 - **No tokens in URLs or logs:** Neither GitHub OAuth access tokens nor application JWTs are placed in redirect URLs or logs. Stored GitHub tokens are encrypted with AES-256-GCM.
+
+## Reliability, Proxy & Multi-Instance Configuration
+
+- **`TRUST_PROXY`** (do **not** assume `1` is universally safe):
+  - `0` — local development / direct traffic (no reverse proxy).
+  - `1` — single edge proxy (direct browser → Render).
+  - `2` — two proxies (browser → Vercel rewrite proxy → Render).
+- **`RATE_LIMIT_STORE=postgres`** (default): shared atomic rate-limit buckets stored in PostgreSQL (`rate_limit_buckets`). `apiRateLimiter` runs after `attachUserIfPresent` so authenticated traffic is keyed by `userId` while unauthenticated traffic falls back to IP.
+- **`OPERATION_LOCK_TTL_MS=300000`**: lease duration for PostgreSQL distributed locks (`operation_locks`) preventing overlapping analysis/handover jobs across instances, with safe owner-token release and expired-lease recovery.
+- **Database-enforced ingestion uniqueness:** `repository_ingestions_active_unique_idx` guarantees at most one `PENDING`/`PROCESSING` ingestion per repository across all backend instances.
+- **Timeouts & retries:** `GITHUB_REQUEST_TIMEOUT_MS=15000` (bounded retries on idempotent GETs only) and `LLM_REQUEST_TIMEOUT_MS=45000` (`retries: 0` so billable LLM POSTs are never blindly repeated). Timeouts remain active through response-body consumption.

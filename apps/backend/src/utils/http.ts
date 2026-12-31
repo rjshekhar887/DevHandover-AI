@@ -17,12 +17,22 @@ function sleep(ms: number): Promise<void> {
  * Performs fetch with an AbortController timeout and optional bounded retries.
  * Safe default: retries=0 so billable/state-changing requests are never blindly repeated.
  * Pass retries > 0 only for idempotent GET/HEAD operations.
+ * When `consume` is provided, the timeout remains active until response-body reading finishes.
  */
 export async function fetchWithTimeoutAndRetry(
   url: string,
   init: RequestInit = {},
   options: FetchWithRetryOptions = {}
 ): Promise<Response> {
+  return fetchAndConsumeWithTimeoutAndRetry(url, init, async (res) => res, options);
+}
+
+export async function fetchAndConsumeWithTimeoutAndRetry<T>(
+  url: string,
+  init: RequestInit = {},
+  consume: (response: Response) => Promise<T>,
+  options: FetchWithRetryOptions = {}
+): Promise<T> {
   const timeoutMs = options.timeoutMs ?? 15_000;
   const maxRetries = Math.max(0, options.retries ?? 0);
   const baseDelayMs = options.baseDelayMs ?? 250;
@@ -45,7 +55,8 @@ export async function fetchWithTimeoutAndRetry(
         continue;
       }
 
-      return response;
+      // Timeout stays active while consuming the response body.
+      return await consume(response);
     } catch (error) {
       lastError = error;
       const isAbort = error instanceof Error && error.name === 'AbortError';

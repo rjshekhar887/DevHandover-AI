@@ -33,9 +33,13 @@ export const envSchema = z.object({
 
   // Rate limiting
   RATE_LIMIT_ENABLED: envBoolean(true),
+  RATE_LIMIT_STORE: z.enum(['postgres', 'memory']).default('postgres'),
   AUTH_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
   API_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(200),
   EXPENSIVE_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(15),
+
+  // Distributed lock TTL (ms) for expensive analysis / handover jobs
+  OPERATION_LOCK_TTL_MS: z.coerce.number().int().positive().default(5 * 60 * 1000),
 
   // External request timeouts (ms)
   GITHUB_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),

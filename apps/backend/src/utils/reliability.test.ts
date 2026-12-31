@@ -1,10 +1,32 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchWithTimeoutAndRetry } from './http';
-import { isLockActive, withConcurrencyLock } from './concurrency';
+
+const { prismaMock } = vi.hoisted(() => ({
+  prismaMock: {
+    $queryRaw: vi.fn(),
+    operationLock: {
+      deleteMany: vi.fn(),
+    },
+  },
+}));
+
+vi.mock('../config', () => ({
+  config: {
+    OPERATION_LOCK_TTL_MS: 60_000,
+    LOG_LEVEL: 'error',
+  },
+  isDevelopment: false,
+  isProduction: false,
+  isTest: true,
+}));
+vi.mock('../prisma/client', () => ({ prisma: prismaMock }));
+
+import { fetchAndConsumeWithTimeoutAndRetry, fetchWithTimeoutAndRetry } from './http';
+import { acquireDistributedLock, releaseDistributedLock, withConcurrencyLock } from './concurrency';
 import { ConflictError, ServiceUnavailableError } from './errors';
 
-describe('HTTP timeout/retry and concurrency lock utilities', () => {
+describe('HTTP timeout/retry and distributed concurrency lock utilities', () => {
   afterEach(() => {
+    vi.clearAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -37,45 +59,63 @@ describe('HTTP timeout/retry and concurrency lock utilities', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('aborts hung upstream requests and throws ServiceUnavailableError on timeout', async () => {
+  it('keeps timeout active through response-body consumption', async () => {
     vi.stubGlobal('fetch', (_url: string, init: RequestInit) =>
-      new Promise((_resolve, reject) => {
-        init.signal?.addEventListener('abort', () => {
-          const err = new Error('aborted');
-          err.name = 'AbortError';
-          reject(err);
-        });
-      })
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        text: () =>
+          new Promise<string>((_resolve, reject) => {
+            init.signal?.addEventListener('abort', () => {
+              const err = new Error('body aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+      } as unknown as Response)
     );
 
     await expect(
-      fetchWithTimeoutAndRetry('https://slow.example.test', {}, { timeoutMs: 25, retries: 0 })
+      fetchAndConsumeWithTimeoutAndRetry(
+        'https://slow-body.example.test',
+        {},
+        (r) => r.text(),
+        { timeoutMs: 25, retries: 0 }
+      )
     ).rejects.toThrow(ServiceUnavailableError);
   });
 
-  it('rejects duplicate concurrent operations with 409 and always releases lock on failure', async () => {
-    let releaseFirst!: () => void;
-    const firstPromise = withConcurrencyLock('job:1', 'Already running', () =>
-      new Promise<string>((resolve) => {
-        releaseFirst = () => resolve('done');
-      })
-    );
+  it('rejects duplicate lock acquisition with 409 and always releases owned lock on error', async () => {
+    prismaMock.$queryRaw.mockResolvedValueOnce([]);
+    prismaMock.operationLock.deleteMany.mockResolvedValue({ count: 1 });
 
-    expect(isLockActive('job:1')).toBe(true);
     await expect(
-      withConcurrencyLock('job:1', 'Already running', async () => 'duplicate')
+      withConcurrencyLock('job:busy', 'Already running', async () => 'never')
     ).rejects.toThrow(ConflictError);
+    expect(prismaMock.operationLock.deleteMany).not.toHaveBeenCalled();
 
-    releaseFirst();
-    expect(await firstPromise).toBe('done');
-    expect(isLockActive('job:1')).toBe(false);
+    // Acquired lock released in finally even when fn throws
+    let capturedOwner = '';
+    prismaMock.$queryRaw.mockImplementationOnce(async (_strings: unknown, _key: string, ownerToken: string) => {
+      capturedOwner = ownerToken;
+      return [{ ownerToken }];
+    });
 
-    // Lock is released even when the operation throws
     await expect(
-      withConcurrencyLock('job:2', 'Already running', async () => {
+      withConcurrencyLock('job:fail', 'Already running', async () => {
         throw new Error('boom');
       })
     ).rejects.toThrow('boom');
-    expect(isLockActive('job:2')).toBe(false);
+
+    expect(prismaMock.operationLock.deleteMany).toHaveBeenCalledWith({
+      where: { key: 'job:fail', ownerToken: capturedOwner },
+    });
+
+    // Helper sanity check
+    prismaMock.$queryRaw.mockResolvedValueOnce([]);
+    const denied = await acquireDistributedLock('job:busy', 1000);
+    expect(denied.acquired).toBe(false);
+    prismaMock.operationLock.deleteMany.mockResolvedValueOnce({ count: 0 });
+    expect(await releaseDistributedLock('job:busy', 'wrong-token')).toBe(false);
   });
 });

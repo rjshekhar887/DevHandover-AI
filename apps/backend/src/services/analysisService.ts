@@ -3,7 +3,7 @@ import { config } from '../config';
 import { prisma } from '../prisma/client';
 import { BadRequestError, ServiceUnavailableError } from '../utils/errors';
 import { logger } from '../utils/logger';
-import { fetchWithTimeoutAndRetry } from '../utils/http';
+import { fetchAndConsumeWithTimeoutAndRetry } from '../utils/http';
 import { withConcurrencyLock } from '../utils/concurrency';
 
 const evidenceSchema = z.object({ path: z.string().min(1), reason: z.string().min(1) });
@@ -59,18 +59,23 @@ async function requestAnalysis(files: SourceFile[]): Promise<AnalysisResult> {
   }).join('\n');
   const prompt = `You are analyzing an ingested source repository. Use only the supplied files. Return JSON only matching this exact shape: {summary,architecture:{layers:string[],entrypoints:string[]},modules:[{name,responsibility,evidence:[{path,reason}]}],dependencies:[{name,purpose,evidence}],techDecisions:[{decision,rationale,evidence}],knowledgeGaps:[{title,description,category,severity,evidence}],risks:[{title,description,category,likelihood,impact,mitigation,evidence}],interviewQuestions:[{question,category,evidence}],handover:{title,markdown,evidence}}. Every evidence.path and architecture.entrypoints item must exactly match a supplied file path. Do not claim facts that lack supplied-file evidence. Use gaps/risks for uncertainty or observable technical concerns only.\n\n${packet}`;
   const baseUrl = config.LLM_BASE_URL || 'https://api.openai.com/v1';
-  const response = await fetchWithTimeoutAndRetry(
+  const { ok, status, text } = await fetchAndConsumeWithTimeoutAndRetry(
     `${baseUrl.replace(/\/$/, '')}/chat/completions`,
     {
       method: 'POST',
       headers: { Authorization: `Bearer ${config.LLM_API_KEY}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: config.LLM_MODEL, temperature: 0.1, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: 'You are a cautious software handover analyst. Return valid JSON only.' }, { role: 'user', content: prompt }] }),
     },
-    // Never blindly retry billable LLM POST requests.
+    async (response) => ({
+      ok: response.ok,
+      status: response.status,
+      text: await response.text(),
+    }),
+    // Never blindly retry billable LLM POST requests; timeout covers body reading.
     { timeoutMs: config.LLM_REQUEST_TIMEOUT_MS, retries: 0 }
   );
-  if (!response.ok) {
-    const providerBody = await response.text();
+  if (!ok) {
+    const providerBody = text;
     let providerErrorCode: string | undefined;
     let providerErrorMessage = providerBody;
     try {
@@ -81,13 +86,13 @@ async function requestAnalysis(files: SourceFile[]): Promise<AnalysisResult> {
       // Preserve a non-JSON provider response as diagnostic text.
     }
     logger.error('LLM provider analysis request failed', {
-      providerStatus: response.status,
+      providerStatus: status,
       providerErrorCode,
       providerErrorMessage,
     });
-    throw new ServiceUnavailableError(`LLM analysis request failed (${response.status}). Check LLM_API_KEY, LLM_BASE_URL, model access, and provider availability.`);
+    throw new ServiceUnavailableError(`LLM analysis request failed (${status}). Check LLM_API_KEY, LLM_BASE_URL, model access, and provider availability.`);
   }
-  const body = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+  const body = JSON.parse(text) as { choices?: Array<{ message?: { content?: string } }> };
   const content = body.choices?.[0]?.message?.content;
   if (!content) throw new ServiceUnavailableError('LLM response did not contain analysis content.');
   return analysisSchema.parse(JSON.parse(cleanJson(content)));

@@ -20,6 +20,10 @@ const { prismaMock, aiServiceMock, authzMock } = vi.hoisted(() => ({
       create: vi.fn(),
       update: vi.fn(),
     },
+    operationLock: {
+      deleteMany: vi.fn(),
+    },
+    $queryRaw: vi.fn(),
   },
   aiServiceMock: {
     buildMockContext: vi.fn(),
@@ -36,7 +40,7 @@ const { prismaMock, aiServiceMock, authzMock } = vi.hoisted(() => ({
 }));
 
 vi.mock('../config', () => ({
-  config: { JWT_SECRET: 'ai-route-test-secret' },
+  config: { JWT_SECRET: 'ai-route-test-secret', RATE_LIMIT_ENABLED: false, OPERATION_LOCK_TTL_MS: 60_000 },
   isDevelopment: false,
   isProduction: false,
   isTest: true,
@@ -83,6 +87,8 @@ describe('AI Handover Routes', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    prismaMock.$queryRaw.mockImplementation(async (_strings: unknown, _key: string, ownerToken: string) => [{ ownerToken }]);
+    prismaMock.operationLock.deleteMany.mockResolvedValue({ count: 1 });
     authzMock.requireProjectAccess.mockResolvedValue({
       id: PROJECT_ID,
       ownerId: USER_ID,
