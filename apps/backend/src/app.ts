@@ -10,6 +10,7 @@ import morgan from 'morgan';
 import { config, isDevelopment } from './config';
 import { logger, logHttp } from './utils/logger';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
+import { getAllowedCorsOrigins } from './utils/cookies';
 import healthRoutes from './routes/healthRoutes';
 import projectRoutes from './routes/projectRoutes';
 import githubRoutes from './routes/githubRoutes';
@@ -27,9 +28,10 @@ app.use(helmet({
   contentSecurityPolicy: isDevelopment ? false : undefined,
 }));
 
-// CORS configuration
+// CORS configuration (supports comma-separated origins for Vercel preview/prod + local dev)
+const allowedOrigins = getAllowedCorsOrigins();
 app.use(cors({
-  origin: config.CORS_ORIGIN,
+  origin: allowedOrigins.length <= 1 ? (allowedOrigins[0] || config.CORS_ORIGIN) : allowedOrigins,
   credentials: config.CORS_CREDENTIALS,
   methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],

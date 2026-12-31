@@ -23,6 +23,10 @@ const { configState, prismaMock } = vi.hoisted(() => ({
 
 vi.mock('../config', () => configState);
 vi.mock('../prisma/client', () => ({ prisma: prismaMock }));
+vi.mock('../services/githubService', () => ({
+  buildOAuthUrl: vi.fn(),
+  generateOAuthState: vi.fn(),
+}));
 vi.mock('../utils/logger', () => ({
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
   logError: vi.fn(),

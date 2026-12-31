@@ -31,6 +31,7 @@ const { githubServiceMock, oauthStates, prismaMock } = vi.hoisted(() => {
       exchangeCodeForToken: vi.fn(),
       fetchGitHubUser: vi.fn(),
       fetchGitHubEmails: vi.fn(),
+      findOrCreateUserByGitHubIdentity: vi.fn(),
       upsertGitHubConnection: vi.fn(),
       getGitHubConnection: vi.fn(),
       deleteGitHubConnection: vi.fn(),
@@ -144,6 +145,7 @@ describe('GitHub OAuth browser binding', () => {
     }) => {
       const record = {
         id: `state-${oauthStates.size + 1}`,
+        intent: 'LINK',
         ...data,
         consumedAt: null,
       };

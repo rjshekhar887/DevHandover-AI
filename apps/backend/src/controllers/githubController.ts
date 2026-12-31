@@ -11,6 +11,12 @@ import { prisma } from '../prisma/client';
 import { logger } from '../utils/logger';
 import { asyncHandler } from '../middleware/errorHandler';
 import { UnauthorizedError, BadRequestError, ConflictError, InternalServerError, NotFoundError } from '../utils/errors';
+import {
+  appendQueryParams,
+  resolveSafeRedirectUri,
+  setSessionCookie,
+} from '../utils/cookies';
+import { signSessionToken } from './authController';
 import { projectAccessWhere, requireProjectAccess } from '../services/projectAuthorization';
 import { oauthCallbackSchema } from '../validators/githubValidator';
 import {
@@ -19,6 +25,7 @@ import {
   exchangeCodeForToken,
   fetchGitHubUser,
   fetchGitHubEmails,
+  findOrCreateUserByGitHubIdentity,
   upsertGitHubConnection,
   getGitHubConnection,
   deleteGitHubConnection,
@@ -42,7 +49,7 @@ function hashOAuthState(state: string): string {
 const oauthBindingCookieOptions = {
   httpOnly: true,
   secure: isProduction,
-  sameSite: 'lax' as const,
+  sameSite: (isProduction ? 'none' : 'lax') as 'none' | 'lax',
   path: OAUTH_CALLBACK_PATH,
 };
 
@@ -82,10 +89,11 @@ export const initiateOAuth = asyncHandler(async (req: Request, res: Response): P
   }
 
   const { redirectUri } = req.query as { redirectUri?: string };
+  const safeRedirectUri = resolveSafeRedirectUri(redirectUri, '/github/callback');
   const state = generateOAuthState();
   const browserBinding = generateOAuthState();
 
-  // Bind the one-time state to this authenticated user and browser in PostgreSQL.
+  // Bind the one-time LINK state to this authenticated user and browser in PostgreSQL.
   const userId = req.user!.id;
   const now = new Date(Date.now());
   const expiresAt = new Date(now.getTime() + OAUTH_STATE_TTL_MS);
@@ -93,9 +101,10 @@ export const initiateOAuth = asyncHandler(async (req: Request, res: Response): P
   await prisma.oAuthState.create({
     data: {
       stateHash: hashOAuthState(state),
+      intent: 'LINK',
       userId,
       browserBinding,
-      redirectUri: redirectUri ?? null,
+      redirectUri: safeRedirectUri,
       expiresAt,
     },
   });
@@ -173,11 +182,24 @@ export const handleOAuthCallback = asyncHandler(async (req: Request, res: Respon
   }
 
   const { code, error, error_description } = parsedCallback.data.query;
+  if (stateData.intent !== 'LOGIN' && stateData.intent !== 'LINK') {
+    throw new BadRequestError('Invalid OAuth state intent');
+  }
+  const isLoginIntent = stateData.intent === 'LOGIN';
+  if (!isLoginIntent && !stateData.userId) {
+    throw new BadRequestError('Invalid OAuth linking state');
+  }
+  const fallbackTarget = resolveSafeRedirectUri(
+    stateData.redirectUri ?? undefined,
+    isLoginIntent ? '/' : '/github/callback'
+  );
 
   if (error) {
-    logger.warn('GitHub OAuth error');
-    const frontendUrl = config.CORS_ORIGIN || 'http://localhost:5173';
-    const errorUrl = `${frontendUrl}/github/callback?error=${encodeURIComponent(error)}&error_description=${encodeURIComponent(error_description || '')}`;
+    logger.warn('GitHub OAuth error', { intent: stateData.intent });
+    const errorUrl = appendQueryParams(fallbackTarget, {
+      error,
+      ...(error_description ? { error_description } : {}),
+    });
     res.redirect(errorUrl);
     return;
   }
@@ -193,11 +215,31 @@ export const handleOAuthCallback = asyncHandler(async (req: Request, res: Respon
     // Fetch GitHub user profile
     const githubUser = await fetchGitHubUser(tokenResponse.access_token);
 
-    // Fetch primary email
+    // Fetch primary verified email
     const emails = await fetchGitHubEmails(tokenResponse.access_token);
     const primaryEmail = emails.find(e => e.primary && e.verified)?.email || githubUser.email;
 
-    // Store the connection on the authenticated platform user that initiated OAuth.
+    if (isLoginIntent) {
+      // Unauthenticated sign-in: identify/create strictly by stable githubId; never auto-merge by email.
+      const user = await findOrCreateUserByGitHubIdentity(
+        githubUser,
+        primaryEmail,
+        tokenResponse.access_token,
+        tokenResponse.scope
+      );
+
+      // Issue HttpOnly session cookie — NEVER pass JWT or GitHub token in redirect URL!
+      const sessionToken = signSessionToken(user);
+      setSessionCookie(res, sessionToken);
+      res.redirect(fallbackTarget);
+      return;
+    }
+
+    // Authenticated linking flow: require bound userId and reject cross-user GitHub ID conflicts.
+    if (!stateData.userId) {
+      throw new BadRequestError('Invalid OAuth linking state');
+    }
+
     await upsertGitHubConnection(
       stateData.userId,
       githubUser,
@@ -205,18 +247,17 @@ export const handleOAuthCallback = asyncHandler(async (req: Request, res: Respon
       tokenResponse.scope
     );
 
-    // Redirect to frontend with success
-    const frontendUrl = config.CORS_ORIGIN || 'http://localhost:5173';
-    const redirectUri = stateData.redirectUri || `${frontendUrl}/github/callback?connected=true`;
-    res.redirect(redirectUri);
+    res.redirect(fallbackTarget);
   } catch (error) {
+    const errorCode = error instanceof ConflictError
+      ? (isLoginIntent ? 'email_in_use' : 'github_already_linked')
+      : 'callback_failed';
     logger.error('OAuth callback failed', {
+      intent: stateData.intent,
       errorType: error instanceof Error ? error.name : 'UnknownError',
     });
 
-    const frontendUrl = config.CORS_ORIGIN || 'http://localhost:5173';
-    const errorUrl = `${frontendUrl}/github/callback?error=callback_failed`;
-    res.redirect(errorUrl);
+    res.redirect(appendQueryParams(fallbackTarget, { error: errorCode }));
   }
 });
 

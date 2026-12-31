@@ -6,7 +6,7 @@
 import { config } from '../config';
 import { prisma } from '../prisma/client';
 import { logger } from '../utils/logger';
-import { UnauthorizedError, BadRequestError, ServiceUnavailableError, InternalServerError } from '../utils/errors';
+import { UnauthorizedError, BadRequestError, ConflictError, ServiceUnavailableError, InternalServerError } from '../utils/errors';
 import { encryptOAuthToken, decryptOAuthToken } from '../utils/tokenEncryption';
 
 // Types
@@ -80,13 +80,14 @@ export function generateOAuthState(): string {
 }
 
 /**
- * Build GitHub OAuth authorization URL
+ * Build GitHub OAuth authorization URL.
+ * Login uses minimal identity scope ("read:user user:email"); linking uses repository scope.
  */
-export function buildOAuthUrl(state: string): string {
+export function buildOAuthUrl(state: string, scope = 'repo read:user user:email'): string {
   const params = new URLSearchParams({
     client_id: config.GITHUB_CLIENT_ID || '',
     redirect_uri: config.GITHUB_CALLBACK_URL || '',
-    scope: 'repo read:user user:email',
+    scope,
     state,
     allow_signup: 'true',
   });
@@ -172,7 +173,121 @@ export async function fetchGitHubEmails(accessToken: string): Promise<Array<{ em
 }
 
 /**
- * Store or update GitHub connection for a user with AES-256-GCM token encryption.
+ * Sign in (or register) a platform user strictly by stable GitHub user ID.
+ * Never automatically merges with an existing account solely by matching email.
+ */
+export async function findOrCreateUserByGitHubIdentity(
+  githubUser: GitHubUser,
+  verifiedEmail: string | null | undefined,
+  accessToken: string,
+  scope: string
+): Promise<{ id: string; email: string; name: string | null; avatarUrl: string | null; isNewUser: boolean }> {
+  const githubId = githubUser.id.toString();
+  const encryptedToken = encryptOAuthToken(accessToken);
+  const fallbackEmail = `github-${githubId}@users.noreply.github.com`;
+  const candidateEmail = (verifiedEmail || githubUser.email || fallbackEmail).trim().toLowerCase();
+
+  return prisma.$transaction(async (tx) => {
+    const existingConnection = await tx.gitHubConnection.findUnique({
+      where: { githubId },
+      include: {
+        user: { select: { id: true, email: true, name: true, avatarUrl: true } },
+      },
+    });
+
+    if (existingConnection) {
+      await tx.gitHubConnection.update({
+        where: { id: existingConnection.id },
+        data: {
+          login: githubUser.login,
+          name: githubUser.name,
+          email: verifiedEmail ?? githubUser.email,
+          avatarUrl: githubUser.avatar_url,
+          accessToken: encryptedToken,
+          scope,
+          connectedAt: new Date(),
+          disconnectedAt: null,
+        },
+      });
+      return { ...existingConnection.user, isNewUser: false };
+    }
+
+    const existingUserByGitHubId = await tx.user.findUnique({
+      where: { githubId },
+      select: { id: true, email: true, name: true, avatarUrl: true },
+    });
+
+    if (existingUserByGitHubId) {
+      await tx.gitHubConnection.upsert({
+        where: { userId: existingUserByGitHubId.id },
+        update: {
+          githubId,
+          login: githubUser.login,
+          name: githubUser.name,
+          email: verifiedEmail ?? githubUser.email,
+          avatarUrl: githubUser.avatar_url,
+          accessToken: encryptedToken,
+          scope,
+          tokenType: 'bearer',
+          connectedAt: new Date(),
+          disconnectedAt: null,
+        },
+        create: {
+          userId: existingUserByGitHubId.id,
+          githubId,
+          login: githubUser.login,
+          name: githubUser.name,
+          email: verifiedEmail ?? githubUser.email,
+          avatarUrl: githubUser.avatar_url,
+          accessToken: encryptedToken,
+          scope,
+          tokenType: 'bearer',
+        },
+      });
+      return { ...existingUserByGitHubId, isNewUser: false };
+    }
+
+    // Never silently merge an unlinked account purely by email match.
+    const emailOwner = await tx.user.findUnique({
+      where: { email: candidateEmail },
+      select: { id: true },
+    });
+    if (emailOwner) {
+      throw new ConflictError('An account with this email already exists. Sign in first and link your GitHub account.');
+    }
+
+    const createdUser = await tx.user.create({
+      data: {
+        email: candidateEmail,
+        name: githubUser.name || githubUser.login,
+        avatarUrl: githubUser.avatar_url,
+        githubId,
+        githubLogin: githubUser.login,
+      },
+      select: { id: true, email: true, name: true, avatarUrl: true },
+    });
+
+    await tx.gitHubConnection.create({
+      data: {
+        userId: createdUser.id,
+        githubId,
+        login: githubUser.login,
+        name: githubUser.name,
+        email: verifiedEmail ?? githubUser.email,
+        avatarUrl: githubUser.avatar_url,
+        accessToken: encryptedToken,
+        scope,
+        tokenType: 'bearer',
+      },
+    });
+
+    return { ...createdUser, isNewUser: true };
+  });
+}
+
+/**
+ * Store or update GitHub connection for an already-authenticated user (LINK flow).
+ * Rejects linking if this GitHub account is already attached to a different user.
  */
 export async function upsertGitHubConnection(
   userId: string,
@@ -181,12 +296,21 @@ export async function upsertGitHubConnection(
   scope: string
 ): Promise<void> {
   try {
+    const githubId = githubUser.id.toString();
     const encryptedToken = encryptOAuthToken(accessToken);
     await prisma.$transaction(async (tx) => {
+      const existingByGitHubId = await tx.gitHubConnection.findUnique({
+        where: { githubId },
+        select: { userId: true },
+      });
+      if (existingByGitHubId && existingByGitHubId.userId !== userId) {
+        throw new ConflictError('This GitHub account is already linked to another user');
+      }
+
       await tx.gitHubConnection.upsert({
         where: { userId },
         update: {
-          githubId: githubUser.id.toString(),
+          githubId,
           login: githubUser.login,
           name: githubUser.name,
           email: githubUser.email,
@@ -199,7 +323,7 @@ export async function upsertGitHubConnection(
         },
         create: {
           userId,
-          githubId: githubUser.id.toString(),
+          githubId,
           login: githubUser.login,
           name: githubUser.name,
           email: githubUser.email,
@@ -213,13 +337,16 @@ export async function upsertGitHubConnection(
       await tx.user.update({
         where: { id: userId },
         data: {
-          githubId: githubUser.id.toString(),
+          githubId,
           githubLogin: githubUser.login,
           avatarUrl: githubUser.avatar_url,
         },
       });
     });
   } catch (error) {
+    if (error instanceof ConflictError) {
+      throw error;
+    }
     logger.error('GitHub connection persistence failed', {
       errorType: error instanceof Error ? error.name : 'UnknownError',
     });

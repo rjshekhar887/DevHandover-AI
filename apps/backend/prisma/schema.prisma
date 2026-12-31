@@ -38,16 +38,18 @@ model User {
 model OAuthState {
   id             String    @id @default(cuid())
   stateHash      String    @unique
-  userId         String
+  intent         String    @default("LINK") // LOGIN | LINK
+  userId         String?
   browserBinding String
   redirectUri    String?
   expiresAt      DateTime
   consumedAt     DateTime?
   createdAt      DateTime  @default(now())
 
-  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user           User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+  @@index([intent])
   @@index([expiresAt])
   @@map("oauth_states")
 }

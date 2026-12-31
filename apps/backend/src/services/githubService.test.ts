@@ -28,6 +28,7 @@ const { configMock, prismaMock } = vi.hoisted(() => ({
   },
   prismaMock: {
     gitHubConnection: {
+      findUnique: vi.fn(),
       upsert: vi.fn(),
       delete: vi.fn(),
     },
@@ -69,6 +70,7 @@ import {
 describe('GitHub Service', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    prismaMock.gitHubConnection.findUnique.mockResolvedValue(null);
     prismaMock.$transaction.mockImplementation(
       async (callback: (tx: typeof prismaMock) => Promise<unknown>) => callback(prismaMock)
     );
